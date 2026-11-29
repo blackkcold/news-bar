@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "深度研究复核修复：降级标记不再被覆盖、补搜超时不再丢弃报告、评论转述必须有原文依据、弹窗测高补齐、数字校验与工作台正文恢复",
-  "summary_en": "Harden the deep-research pass: degradations survive the gap round, a gap-round timeout no longer discards round one, commentary must share text with its source, the popup measures every fixed row, and the workbench body is restored",
+  "summary": "一手调研机构记为一级：27 个调研机构域名入来源分级表，一手测量不再与转述同档",
+  "summary_en": "Grade primary research houses tier 1: 27 research domains added to the source tier catalog, so a first-hand measurement no longer reads as a retelling",
   "validation": ""
 }

@@ -12,6 +12,38 @@ struct SourceTierInfo: Codable, Hashable, Sendable {
 /// Static, conservative source tier catalog. It is intentionally small and
 /// data-only: unknown domains stay tier 3 (`isKnown == false`) rather than
 /// being promoted or demoted by heuristics.
+///
+/// **Inclusion rule for tier 1.** Tier 1 is reserved for sources that publish
+/// the number themselves, not a retelling of someone else's number. Three kinds
+/// qualify: a first party (the company, ministry or court the event is about), a
+/// wire service, and a **primary research house that conducts the measurement it
+/// publishes**.
+///
+/// The third kind was added because a smartphone sales figure originates at
+/// Counterpoint or IDC. An unlisted domain defaults to tier 3, and
+/// `buildClaims` only grants a `supports` status when at least one tier-1/2
+/// domain backs the claim — so a claim resting on that measurement alone stayed
+/// `unclear`, and a report whose claims all rested on it could never leave
+/// `unverified`, however well sourced. The reader was being told that a
+/// first-hand measurement is as weak as a reblog of it. (A report that also
+/// cited independent tier-1/2 outlets could still verify before this change;
+/// the gap was specific to evidence that was first-hand but uncatalogued.)
+///
+/// **The grading is per domain, not per page.** This table cannot tell a
+/// research house's own report from a product page or a press-release index on
+/// the same host, and the tier is read from the requested URL before any
+/// redirect. That is a deliberate approximation: the alternative is guessing
+/// the page's nature from its text, which is exactly the kind of heuristic this
+/// catalog exists to avoid. It costs accuracy in one direction only — a weak
+/// page on a strong domain — so the catalog stays short rather than broad.
+///
+/// A research house is listed only when the figures it publishes are
+/// predominantly its own panel, survey or channel check. Houses that mostly
+/// compile other people's numbers stay out even though several of them also run
+/// some primary work: Statista and Mordor both describe primary panels
+/// alongside secondary aggregation, and grading the whole domain tier 1 would
+/// certify their aggregated figures too. A commercial bank's research desk
+/// stays out as well — it analyses public filings rather than measuring.
 enum SourceTierCatalog {
     static func info(for url: String) -> SourceTierInfo {
         guard let host = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines))?.host,
@@ -92,6 +124,59 @@ enum SourceTierCatalog {
         "bbc.co.uk": .primary,
         "who.int": .primary,
         "un.org": .primary,
+
+        // Tier 1 — primary research houses. These conduct the panel, survey or
+        // channel check that produces the number, so a report citing them is
+        // citing the measurement rather than a retelling of it. Ranked here
+        // rather than at tier 3 because an unknown domain defaults to tier 3,
+        // and a smartphone sales figure from Counterpoint was being graded the
+        // same as a blog post quoting Counterpoint.
+        "counterpointresearch.com": .primary,
+        "idc.com": .primary,
+        "canalys.com": .primary,
+        "gartner.com": .primary,
+        "omdia.com": .primary,
+        "techinsights.com": .primary,
+        "strategyanalytics.com": .primary,
+        "trendforce.com": .primary,
+        "gfk.com": .primary,
+        "nielsen.com": .primary,
+        "nielseniq.com": .primary,
+        "circana.com": .primary,
+        "kantar.com": .primary,
+        "ipsos.com": .primary,
+        "euromonitor.com": .primary,
+        "forrester.com": .primary,
+        "sensortower.com": .primary,
+        // Chinese equivalents. CAICT and CNNIC are the official measurement
+        // bodies for telecom and internet statistics; the rest run their own
+        // consumer panels. `caict.ac.cn` in particular could not have been
+        // caught by the suffix rules at all: those cover `.edu.cn`, `.edu` and
+        // `.ac.uk` but not `.ac.cn`, so an official telecom research institute
+        // was graded as an unknown domain before this entry.
+        "caict.ac.cn": .primary,
+        "cnnic.net.cn": .primary,
+        "questmobile.com.cn": .primary,
+        "analysys.cn": .primary,
+        "iresearch.com.cn": .primary,
+        "ccidconsulting.com": .primary,
+        "cinno.com.cn": .primary,
+        "sigmaintell.com": .primary,
+
+        // Tier 1 — industry associations that publish the official count. For
+        // vehicle sales there is no regulator table; the association's tally is
+        // the number everyone else quotes.
+        "caam.org.cn": .primary,
+        "cpcaauto.com": .primary,
+
+        // Deliberately not tier 1, though each is large and named like a
+        // research firm. `statista.com` and `mordorintelligence.com` do run
+        // primary panels, but the numbers they publish are mostly compiled from
+        // other houses, and a domain-level entry would certify those compiled
+        // numbers too. `ihsmarkit.com` / `spglobal.com` are financial data
+        // conglomerates whose research desk analyses public filings rather than
+        // measuring. The bar here is what the domain predominantly publishes,
+        // not whether it has ever run a survey.
 
         // Tier 2 — major national / metropolitan outlets
         "thepaper.cn": .major,
