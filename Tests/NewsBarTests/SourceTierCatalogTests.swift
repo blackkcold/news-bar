@@ -50,6 +50,90 @@ final class SourceTierCatalogTests: XCTestCase {
         XCTAssertEqual(wechat.domain, "qq.com")
     }
 
+    /// A research house that runs the measurement is a first-party source for
+    /// the number it publishes. It used to fall through to "unknown domain",
+    /// which is tier 3 — so a report citing Counterpoint's own smartphone
+    /// sales figure was graded exactly like a blog quoting Counterpoint, and a
+    /// claim resting on that measurement alone could not become `supports`
+    /// (`buildClaims` needs one tier-1/2 domain), which kept such a report at
+    /// `unverified` even when every quoted line checked out verbatim.
+    func testPrimaryResearchHousesAreTierOne() {
+        for url in [
+            "https://counterpointresearch.com/en/insights/china-double-11-smartphone-sales",
+            "https://www.idc.com/getdoc.jsp?containerId=prCHC12345",
+            "https://www.canalys.com/newsroom/china-smartphone-market",
+            "https://www.trendforce.com/presscenter/news/20261126-12",
+            "https://www.gfk.com/insights/smartphone-sales",
+        ] {
+            let info = SourceTierCatalog.info(for: url)
+            XCTAssertEqual(info.tier, .primary, url)
+            XCTAssertTrue(info.isKnown, url)
+        }
+    }
+
+    /// Every entry in the research-house block, asserted one by one. A single
+    /// spot check per block would let a typo in one domain silently leave it at
+    /// the tier-3 default — the exact failure this change exists to fix, and one
+    /// that produces no error anywhere, only a report that never verifies.
+    func testEveryCataloguedResearchHouseDomainResolves() {
+        let domains = [
+            "counterpointresearch.com", "idc.com", "canalys.com", "gartner.com",
+            "omdia.com", "techinsights.com", "strategyanalytics.com",
+            "trendforce.com", "gfk.com", "nielsen.com", "nielseniq.com",
+            "circana.com", "kantar.com", "ipsos.com", "euromonitor.com",
+            "forrester.com", "sensortower.com",
+            "caict.ac.cn", "cnnic.net.cn", "questmobile.com.cn", "analysys.cn",
+            "iresearch.com.cn", "ccidconsulting.com", "cinno.com.cn",
+            "sigmaintell.com",
+            "caam.org.cn", "cpcaauto.com",
+        ]
+        for domain in domains {
+            // Both the bare host and the www form, since the catalog normalizes
+            // away the `www.` prefix and a future entry could be written either
+            // way.
+            for host in [domain, "www.\(domain)"] {
+                let info = SourceTierCatalog.info(for: "https://\(host)/some/page")
+                XCTAssertEqual(info.tier, .primary, host)
+                XCTAssertTrue(info.isKnown, host)
+                XCTAssertEqual(info.domain, domain, host)
+            }
+        }
+    }
+
+    /// The official measurement bodies count too, and one of them could not be
+    /// caught by the suffix rules: `.ac.cn` is not in the academic list (which
+    /// covers `.edu.cn`, `.edu` and `.ac.uk`), so CAICT — the institute that
+    /// publishes China's telecom statistics — was graded as an unknown domain.
+    func testOfficialMeasurementBodiesAreTierOne() {
+        let caict = SourceTierCatalog.info(for: "https://www.caict.ac.cn/kxyj/qwfb/")
+        XCTAssertEqual(caict.tier, .primary)
+        XCTAssertTrue(caict.isKnown)
+        XCTAssertEqual(caict.domain, "caict.ac.cn")
+
+        let cnnic = SourceTierCatalog.info(for: "https://www.cnnic.net.cn/n4/2026/")
+        XCTAssertEqual(cnnic.tier, .primary)
+
+        let association = SourceTierCatalog.info(for: "http://www.caam.org.cn/chn/4/cate_39/list_1.html")
+        XCTAssertEqual(association.tier, .primary)
+        XCTAssertEqual(association.domain, "caam.org.cn")
+    }
+
+    /// The tier-1 rule is "publishes the measurement it made", not "is famous
+    /// and named like a research firm". These aggregate or analyse other
+    /// people's figures, so promoting them would let a republished number
+    /// certify itself.
+    func testAggregatorsAndAnalystDesksAreNotTierOne() {
+        for url in [
+            "https://www.statista.com/statistics/1234/smartphone-sales-china/",
+            "https://www.mordorintelligence.com/industry-reports/china-smartphone",
+            "https://www.spglobal.com/marketintelligence/en/news-insights/latest-news-headlines",
+        ] {
+            let info = SourceTierCatalog.info(for: url)
+            XCTAssertNotEqual(info.tier, .primary, url)
+            XCTAssertFalse(info.isKnown, url)
+        }
+    }
+
     func testUniversitySuffixIsTierTwo() {
         let university = SourceTierCatalog.info(for: "https://www.tsinghua.edu.cn/index.htm")
         XCTAssertEqual(university.tier, .major)

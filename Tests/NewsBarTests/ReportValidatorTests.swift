@@ -481,6 +481,102 @@ final class ReportValidatorTests: XCTestCase {
         XCTAssertEqual(report.promptVersion, ResearchPrompts.version)
     }
 
+    /// A research house's own measurement now counts as a first-party source.
+    ///
+    /// This is the end-to-end consequence of the catalog change, and it is the
+    /// reason for it: before, Counterpoint was an unknown domain (tier 3), so a
+    /// claim it supported alone plus one industry outlet stayed `.unclear` and
+    /// the report could never reach a verified verdict — while telling the
+    /// reader a first-hand sales measurement was as weak as a reblog of it.
+    func testResearchHouseMeasurementReachesMostlyConfirmed() {
+        let researchURL = "https://counterpointresearch.com/en/insights/china-double-11-smartphone-sales"
+        let outletURL = "https://www.sohu.com/a/1102272645_120491808"
+        let quote = "2026年双十一期间中国智能手机销量同比下降17%。"
+
+        var draft = ResearchDraft()
+        draft.summary = "销量同比下降。"
+        draft.overview = "调研机构发布数据，行业媒体报道。"
+        draft.claims = [
+            ClaimCheck(claim: "双十一手机销量同比下降", status: .supports, evidenceIDs: ["E1", "E2"], note: ""),
+        ]
+
+        let candidates = [
+            EvidenceCandidate(
+                url: researchURL,
+                title: "Counterpoint Research",
+                quote: quote,
+                claim: "双十一手机销量同比下降",
+                stance: .supports,
+                fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: outletURL,
+                title: "搜狐科技",
+                quote: quote,
+                claim: "双十一手机销量同比下降",
+                stance: .supports,
+                fetchedAt: now
+            ),
+        ]
+
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [
+                    document(researchURL, title: "Counterpoint Research", text: quote),
+                    document(outletURL, title: "搜狐科技", text: quote),
+                ]
+            )
+        )
+
+        XCTAssertEqual(report.verification?.verdict, .mostlyConfirmed)
+        // One tier-1 domain and no third independent domain: strength 2, not 3.
+        XCTAssertEqual(report.verification?.strength, 2)
+        XCTAssertEqual(report.verification?.claims.first?.status, .supports)
+        // The reader-visible warning about weak sourcing must be gone, since a
+        // first-party measurement is now among the sources.
+        XCTAssertFalse(
+            report.limitations.contains(L10n.string("research.limitation.lowTier", language: .en))
+        )
+    }
+
+    /// The promotion must not lift everything else with it: an industry outlet
+    /// on its own still cannot certify a claim, and the low-tier warning still
+    /// fires for that report.
+    func testIndustryOutletAloneStillStaysUnverified() {
+        let quote = "据行业媒体报道，双十一手机销量同比下降。"
+        var draft = ResearchDraft()
+        draft.summary = "销量下降。"
+        draft.overview = "行业媒体报道。"
+        draft.claims = [
+            ClaimCheck(claim: "双十一手机销量同比下降", status: .supports, evidenceIDs: ["E1"], note: ""),
+        ]
+
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: [
+                    EvidenceCandidate(
+                        url: "https://www.sohu.com/a/1",
+                        title: "搜狐科技",
+                        quote: quote,
+                        claim: "双十一手机销量同比下降",
+                        stance: .supports,
+                        fetchedAt: now
+                    ),
+                ],
+                documents: [document("https://www.sohu.com/a/1", title: "搜狐科技", text: quote)]
+            )
+        )
+
+        XCTAssertEqual(report.verification?.verdict, .unverified)
+        XCTAssertEqual(report.verification?.strength, 0)
+        XCTAssertTrue(
+            report.limitations.contains(L10n.string("research.limitation.lowTier", language: .en))
+        )
+    }
+
     func testMixedVerdictWhenTierOneSourcesDisagree() {
         let report = ReportValidator.validate(
             input(
