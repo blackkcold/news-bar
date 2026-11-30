@@ -62,6 +62,13 @@ enum ReaderFacingText {
         }
         check("summary", draft.summary)
         check("overview", draft.overview)
+        // Key points are the popup's first screen; a fresh run must catch a leak
+        // here before the report is built, or the draft path would let through
+        // what the stored-report path removes.
+        for (index, item) in draft.brief.enumerated() {
+            check("brief[\(index)].label", item.label)
+            check("brief[\(index)].text", item.text)
+        }
         for (index, node) in draft.timeline.enumerated() {
             check("timeline[\(index)].title", node.title)
             check("timeline[\(index)].detail", node.detail)
@@ -147,6 +154,19 @@ enum ReaderFacingText {
             .filter { !containsInternalTerm($0) }
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Key points are the first thing the popup draws, so they are the worst
+        // possible place for pipeline vocabulary to survive. Without this, a
+        // card reading 「据证据卡 E3，条款自 2027 年起施行」 passes the substance
+        // gate (it carries a figure) and lands above the prose, which is exactly
+        // the leak this file exists to stop.
+        //
+        // A dirty card is dropped rather than blanked: an empty row on the first
+        // screen is worse than one card fewer, and the remaining cards are still
+        // true independent points.
+        output.brief = output.brief.filter { item in
+            !containsInternalTerm(item.label) && !containsInternalTerm(item.text)
+        }
 
         return output
     }

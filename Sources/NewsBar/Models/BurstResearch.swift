@@ -66,6 +66,57 @@ enum BurstSearchStatus: String, Codable, Sendable {
     case failed
 }
 
+/// One key point of a report, for the popup's first screen.
+///
+/// The first screen used to be `overview` alone: a single prose blob. Measured
+/// on this machine, 43% of reports added two or fewer numbers beyond the source
+/// article — the ceiling was the shape, not the material. A reader scanning the
+/// popup needs the substance as separate points ("what the rule says", "when it
+/// starts"), which prose can carry only if they read all of it.
+///
+/// Every card must be checkable on its own: `text` has to contain a figure, a
+/// date or a named party. A card that only restates the headline is noise, and
+/// the validator drops it.
+struct BriefItem: Codable, Hashable, Sendable {
+    /// What this point answers, in two to six characters: "新规内容", "施行时间",
+    /// "横向对比". Shown as the card's caption.
+    var label: String = ""
+    /// One or two sentences. Must carry a figure, a date or a named party.
+    var text: String = ""
+    /// Which of the five reader questions this point answers, when it answers
+    /// one. Nil is common and correct.
+    var angle: ResearchAngle? = nil
+    /// The evidence this point rests on. **Empty means background**: the report
+    /// knows this from the seed article or the dossier, not from a verified
+    /// quote. The popup draws the two differently, because "we read it" and "we
+    /// verified it" are not the same claim.
+    var evidenceIDs: [String] = []
+
+    init(
+        label: String = "",
+        text: String = "",
+        angle: ResearchAngle? = nil,
+        evidenceIDs: [String] = []
+    ) {
+        self.label = label
+        self.text = text
+        self.angle = angle
+        self.evidenceIDs = evidenceIDs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case label, text, angle, evidenceIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        angle = try container.decodeIfPresent(ResearchAngle.self, forKey: .angle)
+        evidenceIDs = try container.decodeIfPresent([String].self, forKey: .evidenceIDs) ?? []
+    }
+}
+
 struct BurstResearch: Codable, Hashable, Sendable {
     var summary: String = ""
     var overview: String = ""
@@ -94,6 +145,12 @@ struct BurstResearch: Codable, Hashable, Sendable {
     /// source count. Empty for a report produced before this field existed.
     var commentary: [CommentaryItem] = []
 
+    /// The report's key points, for the popup's first screen. Empty for a report
+    /// produced before this field existed, and for one whose synthesis returned
+    /// none — the popup then draws `overview` alone, which is exactly what it
+    /// did before.
+    var brief: [BriefItem] = []
+
     init(
         summary: String = "",
         overview: String = "",
@@ -109,7 +166,8 @@ struct BurstResearch: Codable, Hashable, Sendable {
         promptVersion: Int = 0,
         depth: ResearchDepth = .standard,
         method: ResearchMethod? = nil,
-        commentary: [CommentaryItem] = []
+        commentary: [CommentaryItem] = [],
+        brief: [BriefItem] = []
     ) {
         self.summary = summary
         self.overview = overview
@@ -126,12 +184,13 @@ struct BurstResearch: Codable, Hashable, Sendable {
         self.depth = depth
         self.method = method
         self.commentary = commentary
+        self.brief = brief
     }
 
     enum CodingKeys: String, CodingKey {
         case summary, overview, timeline, sources, needsRefetch, refetchURLs, searchStatus
         case evidence, verification, limitations, generatedAt, promptVersion, depth, method
-        case commentary
+        case commentary, brief
     }
 
     init(from decoder: Decoder) throws {
@@ -153,6 +212,9 @@ struct BurstResearch: Codable, Hashable, Sendable {
         // Reports written before commentary existed decode to an empty list;
         // an older build never sees the key at all.
         commentary = try container.decodeIfPresent([CommentaryItem].self, forKey: .commentary) ?? []
+        // Empty for every report written before key points existed, which is
+        // what makes the popup fall back to the prose body it always drew.
+        brief = try container.decodeIfPresent([BriefItem].self, forKey: .brief) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -172,6 +234,7 @@ struct BurstResearch: Codable, Hashable, Sendable {
         try container.encode(depth, forKey: .depth)
         try container.encodeIfPresent(method, forKey: .method)
         try container.encode(commentary, forKey: .commentary)
+        try container.encode(brief, forKey: .brief)
     }
 }
 

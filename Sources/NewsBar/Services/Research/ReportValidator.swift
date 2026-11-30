@@ -362,7 +362,8 @@ enum ReportValidator {
                 // that, so only fetched pages may vouch for an attribution.
                 documents: input.documents.filter { $0.value.isFullText },
                 language: input.language
-            )
+            ),
+            brief: validatedBrief(input.draft.brief, evidence: groupedEvidence, idRemap: idRemap)
         )
 
         if verification.verdict == .unverified,
@@ -449,6 +450,11 @@ enum ReportValidator {
             remap[item.id] = existing.id
             // A verified quote is more valuable than an unverified one; a clear
             // stance is more valuable than "unclear". Never invent a stance.
+            //
+            // `angle` must survive both branches. `EvidenceItem` defaults it to
+            // nil, so every rebuild that omits it silently erases the label —
+            // the second of the two reasons a report can end up with no angle
+            // coverage at all even when extraction labelled every quote.
             if !existing.quoteVerified, item.quoteVerified {
                 existing = EvidenceItem(
                     id: existing.id,
@@ -462,7 +468,8 @@ enum ReportValidator {
                     stance: mergedStance(existing.stance, item.stance),
                     tier: existing.tier,
                     syndicationGroup: nil,
-                    fetchedAt: existing.fetchedAt
+                    fetchedAt: existing.fetchedAt,
+                    angle: item.angle ?? existing.angle
                 )
             } else if existing.stance == .unclear, item.stance != .unclear {
                 existing = EvidenceItem(
@@ -477,8 +484,14 @@ enum ReportValidator {
                     stance: mergedStance(existing.stance, item.stance),
                     tier: existing.tier,
                     syndicationGroup: nil,
-                    fetchedAt: existing.fetchedAt
+                    fetchedAt: existing.fetchedAt,
+                    angle: item.angle ?? existing.angle
                 )
+            } else if existing.angle == nil, item.angle != nil {
+                // Neither branch above fires when the incoming item simply
+                // carries a label the kept one lacks (same URL, same stance).
+                // Without this the label is dropped by `output[existingIndex]`.
+                existing.angle = item.angle
             }
             output[existingIndex] = existing
         }
@@ -491,6 +504,136 @@ enum ReportValidator {
         if lhs == rhs { return lhs }
         return .unclear
     }
+
+    // MARK: - Key points
+
+    /// Keeps only the key points that say something a reader can use.
+    ///
+    /// Four gates, all deterministic:
+    ///
+    /// 1. **Substance.** The text must carry something a reader could not have
+    ///    written from the headline alone. See `hasSubstance(_:)`.
+    /// 2. **Evidence remap.** `evidenceIDs` go through the same `idRemap` the
+    ///    claims and the timeline use. `mergeSameURL` folds a page down to one
+    ///    evidence row and remaps the rest, so an unremapped ID is exactly the
+    ///    case that *looks* stale while its quote is still on file. After the
+    ///    extraction change a page returns two or three quotes, which makes most
+    ///    IDs need remapping — filtering without remapping would mark most cards
+    ///    as background and tell the reader a verified point was not verified.
+    /// 3. **Uniqueness.** Two cards with the same text are one card.
+    /// 4. **Count.** Five is the most the popup can show without the cards
+    ///    crowding the prose out: at 620pt wide the row is ~290pt tall and the
+    ///    measured overview needs ~260pt.
+    ///
+    /// Empty `evidenceIDs` is legitimate and means "background": the report read
+    /// this in the seed article or the dossier, not in a verified quote. The
+    /// popup draws those differently on purpose.
+    static func validatedBrief(
+        _ items: [BriefItem],
+        evidence: [EvidenceItem],
+        idRemap: [String: String] = [:]
+    ) -> [BriefItem] {
+        let liveIDs = Set(evidence.map(\.id))
+        var seen: Set<String> = []
+        var output: [BriefItem] = []
+        for item in items {
+            let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, hasSubstance(text) else { continue }
+            let key = TopicFingerprint.normalized(text)
+            guard seen.insert(key).inserted else { continue }
+            // Remap first, then keep what survived: an ID folded into another
+            // row still points at a quote that is on file.
+            let mapped = unique(item.evidenceIDs.map { idRemap[$0] ?? $0 })
+            let ids = unique(mapped.filter { liveIDs.contains($0) })
+            output.append(
+                BriefItem(
+                    label: item.label.trimmingCharacters(in: .whitespacesAndNewlines),
+                    text: text,
+                    angle: item.angle,
+                    evidenceIDs: ids
+                )
+            )
+            if output.count >= 5 { break }
+        }
+        return output
+    }
+
+    /// Whether a card carries enough that a reader could not have written it
+    /// themselves from the headline.
+    ///
+    /// The first version of this required a figure, a date or an attribution,
+    /// and it was wrong: 「取消贷款罚息利率上下限」 is the substance of the story
+    /// and has none of the three, so the gate silently dropped the one card
+    /// worth reading. That is the same failure as the reports this work exists
+    /// to fix — an over-strict rule turning real material into nothing.
+    ///
+    /// So the test is density, not digits:
+    ///
+    /// 1. A figure, a Chinese-only date, or an attributed name is informative on
+    ///    its own — accept immediately.
+    /// 2. Otherwise count the characters left after removing evaluation
+    ///    vocabulary (影响 / 重要 / 值得关注 / 意义 …). A sentence made only of
+    ///    those is a judgment about the story, not a fact from it.
+    ///
+    /// Eight is the floor: 「政策影响深远，值得关注」 leaves two characters, while
+    /// 「取消贷款罚息利率上下限」 leaves eleven.
+    ///
+    /// This is a sieve, not a proof. The extraction and synthesis prompts carry
+    /// the real requirement; this exists so a card that says nothing cannot take
+    /// a line on the first screen.
+    static func hasSubstance(_ text: String) -> Bool {
+        if containsFigureDateOrAttribution(text) { return true }
+        return informativeCharacterCount(text) >= 8
+    }
+
+    /// A figure, a Chinese-only date, or a quoted name.
+    ///
+    /// The figure test is ASCII-only on purpose. `Character.isNumber` is true for
+    /// 一, 二, 三, so 一次 and 三家 would satisfy it — the same trap that made
+    /// timeline figure checking report false positives on Chinese titles.
+    ///
+    /// A Chinese date needs a numeral next to 月 or 日. A bare 年 is not a date:
+    /// 今年, 去年 and 明年 appear in any sentence about anything.
+    static func containsFigureDateOrAttribution(_ text: String) -> Bool {
+        if text.unicodeScalars.contains(where: { $0.isASCII && CharacterSet.decimalDigits.contains($0) }) {
+            return true
+        }
+        let chineseNumerals: Set<Unicode.Scalar> = Set("一二三四五六七八九十".unicodeScalars)
+        if text.unicodeScalars.contains(where: { chineseNumerals.contains($0) }),
+           text.contains("月") || text.contains("日") {
+            return true
+        }
+        return text.contains("「") || text.contains("\u{201C}")
+    }
+
+    /// Characters left after evaluation vocabulary is removed.
+    ///
+    /// Phrase-level removal, not per-character: 影响 is a unit, and deleting 影
+    /// and 响 separately would also mangle 摄影 and 响应.
+    private static func informativeCharacterCount(_ text: String) -> Int {
+        var stripped = text
+        for phrase in vacuousPhrases {
+            stripped = stripped.replacingOccurrences(of: phrase, with: "")
+        }
+        let cjk = stripped.unicodeScalars.filter { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+        }.count
+        // A Latin word carries roughly two Chinese characters' worth of content.
+        let latinWords = stripped.split { !$0.isLetter }.filter { word in
+            word.allSatisfy { $0.isASCII }
+        }.count
+        return cjk + latinWords * 2
+    }
+
+    /// Words that describe an attitude toward the story rather than something
+    /// from it. Kept short on purpose: every entry here is a word a card can be
+    /// made of without saying anything.
+    private static let vacuousPhrases: [String] = [
+        "影响深远", "影响重大", "值得关注", "值得注意", "意义重大", "具有重要意义",
+        "引发关注", "引发广泛关注", "备受关注", "不容忽视", "总的来说", "总体来看",
+        "可以看出", "值得注意的是", "重要", "重大", "深远", "意义", "情况", "方面",
+        "相关", "目前", "未来", "整体", "基本", "问题", "关注", "影响",
+    ]
 
     /// Two evidence items are one syndicated story in either of two ways.
     ///
@@ -575,7 +718,11 @@ enum ReportValidator {
                 stance: item.stance,
                 tier: item.tier,
                 syndicationGroup: groupByIndex[index],
-                fetchedAt: item.fetchedAt
+                fetchedAt: item.fetchedAt,
+                // Grouping is about identity, not about what the quote answers.
+                // Rebuilding without `angle` erased the label for every
+                // syndicated item, which was the third place it was being lost.
+                angle: item.angle
             )
         }
         return output

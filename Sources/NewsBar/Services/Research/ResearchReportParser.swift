@@ -108,6 +108,10 @@ struct ResearchDraft: Sendable, Equatable {
     /// Nothing here is trusted: `ResearchCommentaryValidator` re-checks every
     /// field against the page that was actually read.
     var commentary: [CommentaryCandidate] = []
+    /// Key points for the first screen, before validation. `ReportValidator`
+    /// drops any card without a figure, a date or a named party, and remaps the
+    /// evidence IDs to the ones the report actually kept.
+    var brief: [BriefItem] = []
 }
 
 /// Tolerant decoder for the three JSON contracts. Models wrap JSON in code
@@ -210,11 +214,30 @@ enum ResearchReportParser {
             .filter { !$0.isEmpty }
         draft.limitations = string(object["limitations"]).trimmingCharacters(in: .whitespacesAndNewlines)
         draft.commentary = commentary(from: object["commentary"], now: now)
+        draft.brief = briefItems(from: object["brief"])
 
         guard !draft.summary.isEmpty || !draft.overview.isEmpty || !draft.timeline.isEmpty else {
             return nil
         }
         return draft
+    }
+
+    /// Key points, read leniently. Validation is `ReportValidator`'s job: a card
+    /// with no substance is dropped there, where the evidence IDs can be
+    /// remapped to the ones the report kept.
+    private static func briefItems(from value: Any?) -> [BriefItem] {
+        guard let rawItems = value as? [[String: Any]] else { return [] }
+        return rawItems.compactMap { item -> BriefItem? in
+            let text = string(item["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let angle = ResearchAngle(rawValue: string(item["angle"]).lowercased())
+            return BriefItem(
+                label: string(item["label"]).trimmingCharacters(in: .whitespacesAndNewlines),
+                text: text,
+                angle: angle,
+                evidenceIDs: stringArray(item["evidenceIDs"])
+            )
+        }
     }
 
     // MARK: - Field coercion

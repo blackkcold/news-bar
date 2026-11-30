@@ -270,6 +270,73 @@ final class ResearchPipelineTests: XCTestCase {
 
     // MARK: - Full run
 
+    /// The seed page fails to read and the page it displaced must still be read.
+    ///
+    /// This is the defect the second review found: the substitute was read into
+    /// `readDocuments` but the selection never contained it, so
+    /// `orderedDocuments = selected.compactMap { byURL[...] }` dropped it. The
+    /// fetch was paid for and thrown away, which turned "trade one page for the
+    /// seed" into "lose one page and pay for a useless read".
+    ///
+    /// The differential is `pagesRead`: 4 with the substitute reaching the
+    /// report, 3 without. No unit test on `promotingSeed` can see this — the bug
+    /// lived in the seam between its return value and the reading loop.
+    func testUnreadableSeedStillReadsTheDisplacedPage() async throws {
+        let directory = try researchTestDirectory()
+        let nytimesURL = "https://www.nytimes.com/d"
+        let apnewsURL = "https://www.apnews.com/e"
+        let seedURL = "https://example.com/article"
+
+        // Two extraction batches (standard profile) plus planning and synthesis.
+        let ai = ScriptedAIClient(responses: [
+            .success(AIChatResponse(text: planningJSON, truncated: false)),
+            .success(AIChatResponse(text: extractionJSON, truncated: false)),
+            .success(AIChatResponse(text: extractionJSON, truncated: false)),
+            .success(AIChatResponse(text: synthesisJSON, truncated: false)),
+        ])
+        let (pipeline, _) = makePipeline(
+            directory: directory,
+            ai: ai,
+            hits: [
+                hit(reutersURL, title: "Reuters", rank: 1),
+                hit(bbcURL, title: "BBC", rank: 2),
+                hit(nytimesURL, title: "NYT", rank: 3),
+                hit(apnewsURL, title: "AP", rank: 4),
+            ],
+            // The seed page is unreachable — the ordinary case for a feed link.
+            // Everything else reads, including the page the seed displaced.
+            scrape: { url, _ in
+                if url.contains("reuters") { return self.reutersText }
+                if url.contains("bbc") { return self.bbcText }
+                if url.contains("nytimes") { return self.reutersText }
+                if url.contains("apnews") { return self.bbcText }
+                throw NewsBarError.requestFailed
+            }
+        )
+
+        let execution = await pipeline.run(
+            configuration: configuration(record: researchTestRecord(title: "Event", status: .queued)),
+            progress: { _ in }
+        )
+
+        XCTAssertNil(execution.error)
+        XCTAssertEqual(
+            execution.pagesRead, 4,
+            "the displaced page must take the slot the unreadable seed left empty"
+        )
+        XCTAssertEqual(
+            execution.research.method?.pagesRead, 4,
+            "the run's own method record must agree, or the reader sees 3 pages and 4 sources"
+        )
+        // The seed contributed nothing readable, so no report may claim it.
+        XCTAssertFalse(
+            execution.research.evidence.contains {
+                $0.canonicalURL == ContentIdentity.canonicalURL(seedURL)
+            },
+            "an unread seed page must not appear as evidence"
+        )
+    }
+
     func testRunsAllStagesAndProducesVerifiedReport() async throws {
         let directory = try researchTestDirectory()
         let ai = ScriptedAIClient(responses: [
@@ -498,9 +565,16 @@ final class ResearchPipelineTests: XCTestCase {
             // Both URLs must clear `PageReader.minScrapedCharacters`, or the
             // page degrades to its snippet, the quotes stop verifying, and the
             // gap round is correctly skipped for lack of signal.
+            //
+            // The seed page is deliberately unreachable: this test is about the
+            // gap round, and a readable seed would take slot 1, shifting the
+            // `source:1` / `source:2` indexes the fixture quotes are keyed to.
+            // Throwing for an unknown URL is also what `makePipeline` does.
             scrape: { url, _ in
                 let padding = String(repeating: "补充背景材料。", count: 40)
-                return url.contains("reuters") ? quoteA + padding : quoteC + padding
+                if url.contains("reuters") { return quoteA + padding }
+                if url.contains("bbc") { return quoteC + padding }
+                throw NewsBarError.requestFailed
             },
             direct: failingDirect(),
             now: { clock.now }
@@ -761,8 +835,13 @@ final class ResearchPipelineTests: XCTestCase {
             directory: directory,
             ai: ai,
             hits: [hit(reutersURL, title: "Reuters"), hit(bbcURL, title: "BBC")],
+            // The seed page is unreachable on purpose: a readable seed would take
+            // slot 1 and shift the `source:1` / `source:2` indexes this fixture's
+            // quotes are keyed to. Unknown URLs throw, as in `makePipeline`.
             scrape: { url, _ in
-                url.contains("reuters") ? self.reutersText : self.bbcText
+                if url.contains("reuters") { return self.reutersText }
+                if url.contains("bbc") { return self.bbcText }
+                throw NewsBarError.requestFailed
             }
         )
 
@@ -794,8 +873,13 @@ final class ResearchPipelineTests: XCTestCase {
                 hit(reutersURL, title: "Reuters", rank: 1),
                 hit(bbcURL, title: "BBC", rank: 2),
             ],
+            // The seed page is unreachable on purpose: a readable seed would take
+            // slot 1 and shift the `source:1` / `source:2` indexes this fixture's
+            // quotes are keyed to. Unknown URLs throw, as in `makePipeline`.
             scrape: { url, _ in
-                url.contains("reuters") ? self.reutersText : self.bbcText
+                if url.contains("reuters") { return self.reutersText }
+                if url.contains("bbc") { return self.bbcText }
+                throw NewsBarError.requestFailed
             }
         )
 

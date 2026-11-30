@@ -71,6 +71,14 @@ struct ResearchReportConclusionSection: View {
                 ResearchReaderHeading(section: .conclusion, symbol: "text.alignleft", focus: headingFocus)
             }
 
+            // Key points first. A reader scanning the popup needs the substance
+            // as separate points; the prose below then carries the narrative.
+            // Nothing renders when the report predates `brief` or when every
+            // card failed validation, so an old record looks exactly as it did.
+            if presentation.showsBriefCards, !report.brief.isEmpty {
+                briefCards
+            }
+
             bodyCopy
 
             // The meta strip is hidden only for a legacy report with no sources:
@@ -171,6 +179,89 @@ struct ResearchReportConclusionSection: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The report's key points, as a labeled list above the prose.
+    ///
+    /// Deliberately **not** a card grid. Three reasons:
+    ///
+    /// 1. A grid needs a fixed column width, and a fixed width is what forced
+    ///    the caption truncation this codebase already paid for once;
+    /// 2. the points differ in length — "2027 年 3 月 21 日起施行" is a line,
+    ///    "取消贷款罚息利率上下限，罚息利率、计息方式及宽限期由金融机构与借款人
+    ///    协商确定" is three — so equal cells would waste vertical space on some
+    ///    and clip others;
+    /// 3. a label plus text reads as a definition list, which is what these are:
+    ///    answers to specific questions, not six independent facts.
+    ///
+    /// Height is whatever the content needs. No `frame(height:)` anywhere: the
+    /// panel already sizes itself to measured content height, and a fixed
+    /// container here would clip at 620pt with large text — the exact failure
+    /// the reading sheet was rewritten to remove.
+    ///
+    /// A point with no evidence IDs is background: the report read it in the
+    /// seed article or the dossier but could not verify it against a quote. The
+    /// label stays secondary and a quiet dot marks it, because "we read this"
+    /// and "we verified this" are different claims and the reader is entitled
+    /// to see which one they are getting.
+    private var briefCards: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(report.brief.enumerated()), id: \.offset) { _, item in
+                briefRow(item)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Extra room below, not a rule or a box. The conclusion's VStack spacing
+        // is 12pt and the row spacing above is 9pt, so without this the cards
+        // sat 3pt apart from the prose and read as the first paragraph rather
+        // than as a separate block. Typesetting the separation with whitespace
+        // is this codebase's rule: hierarchy comes from size, family, tracking
+        // and space, never from containers or borders.
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func briefRow(_ item: BriefItem) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            // `minWidth`, not `width`. A fixed 64pt column holds four Chinese
+            // characters at the base size, but the popup scales its fonts with
+            // the system text size (up to 3×), where the same four characters
+            // need ~130pt and would wrap to three lines, dragging the whole row's
+            // baseline with them. A minimum lets the column grow and the text
+            // column absorb the difference; nothing is ever clipped.
+            Text(item.label.isEmpty ? " " : item.label)
+                .font(presentation.bodyFont(11, isRetro: isRetro).weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 64, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(item.text)
+                    // 14, not 13: `fontSize` resolves anything below
+                    // `primaryFallbackThreshold` (13.5) to `secondaryFontSize`,
+                    // so 11 and 13 both came out at 12.5 — the label and its
+                    // own text rendered at the same size, and both came out
+                    // *smaller* than the 16pt prose below them. The first thing
+                    // on screen must not be the smallest type on it.
+                    .font(presentation.bodyFont(14, isRetro: isRetro))
+                    .foregroundStyle(.primary)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if item.evidenceIDs.isEmpty {
+                    // Background, not verified. A 5pt dot rather than a label:
+                    // the distinction has to be visible without spending a line
+                    // on every row, and a lowercase "背景" chip on five rows
+                    // would out-shout the text it annotates.
+                    Circle()
+                        .fill(Color.secondary.opacity(0.45))
+                        .frame(width: 4, height: 4)
+                        .accessibilityLabel("research.report.brief.background".localized)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     /// What chapter 01 must say out loud. A legacy report always gets the
