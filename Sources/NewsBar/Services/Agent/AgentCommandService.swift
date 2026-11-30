@@ -22,6 +22,19 @@ final class AgentCommandService {
     private var needsRescan = false
     private var pendingScan: DispatchWorkItem?
     private var recentCommandTimes: [Date] = []
+    /// Bumped on every `start()` and `stop()`.
+    ///
+    /// A drain is a detached `Task`, and `stop()` cannot cancel one that is
+    /// already inside `await handle(...)`. Without this counter a stopped
+    /// service resumes afterwards, re-reads the inbox **through
+    /// `AgentPaths`**, which resolves `NEWSBAR_AGENT_ROOT` at call time, and
+    /// answers commands that belong to whoever owns the directory now. That is
+    /// not hypothetical: it made CI answer one test's research command with the
+    /// previous test's stub ("R1" instead of "R-active") while the same suite
+    /// passed locally, because only the order of two adjacent tests decided
+    /// which service saw the command. The counter turns "keep going" into an
+    /// explicit decision instead of an accident of timing.
+    private var generation = 0
 
     init(
         settings: AppSettings,
@@ -41,12 +54,16 @@ final class AgentCommandService {
         } catch {
             return
         }
+        generation &+= 1
         pruneArchives()
         startWatching()
         processPending()
     }
 
     func stop() {
+        // Invalidates any drain that is already inside `await`, so it cannot
+        // resume against a directory that now belongs to someone else.
+        generation &+= 1
         pendingScan?.cancel()
         pendingScan = nil
         source?.cancel()
@@ -92,30 +109,47 @@ final class AgentCommandService {
             return
         }
         isProcessing = true
+        let startedGeneration = generation
         Task { @MainActor in
-            defer { isProcessing = false }
+            defer {
+                // Only the drain that still owns the queue clears the flag; a
+                // stale one clearing it would let a second drain start on top
+                // of the live one.
+                if startedGeneration == generation { isProcessing = false }
+            }
             // Drain, then check whether anything arrived while we were busy.
             // `handle` is async now, so the inbox can change under the loop;
             // without this the trailing scan would be lost.
             repeat {
+                // Checked before touching the disk: `AgentPaths` resolves the
+                // root at call time, so a stopped service would otherwise read
+                // whichever directory the process points at *now*.
+                guard startedGeneration == generation else { return }
                 needsRescan = false
                 for url in AgentFile.pendingCommands().prefix(50) {
-                    await processCommand(at: url)
+                    guard startedGeneration == generation else { return }
+                    await processCommand(at: url, generation: startedGeneration)
                 }
             } while needsRescan
         }
     }
 
-    private func processCommand(at url: URL) async {
+    private func processCommand(at url: URL, generation startedGeneration: Int) async {
         let fileID = url.deletingPathExtension().lastPathComponent
         do {
             let data = try AgentFile.read(url)
             let command = try JSONDecoder().decode(AgentCommand.self, from: data)
             let result = await handle(command)
+            // `handle` awaited, and a research start can take seconds. The
+            // service may have been stopped in the meantime — in tests the next
+            // case has already swapped the root — so the reply must not be
+            // written into the new owner's directory with this service's answer.
+            guard startedGeneration == generation else { return }
             persist(result, id: command.id)
             archive(url, id: command.id)
             audit(command, result)
         } catch {
+            guard startedGeneration == generation else { return }
             let result = AgentResult(
                 id: fileID,
                 ok: false,

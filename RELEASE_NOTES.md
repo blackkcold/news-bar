@@ -21,7 +21,7 @@
 
 ### 🧪 回归覆盖
 
-- 全量 2222 tests / 6 skipped / 0 failures。
+- 全量 2223 tests / 6 skipped / 0 failures。
 
 ### 📝 说明
 
