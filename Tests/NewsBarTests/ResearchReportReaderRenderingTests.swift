@@ -593,6 +593,108 @@ final class ResearchReportReaderRenderingTests: XCTestCase {
         )
     }
 
+    /// The workbench must not change at all when key points appear.
+    ///
+    /// A presentation flag can be asserted; what it means is that the workbench
+    /// draws the same pixels. This renders the same report twice through the
+    /// workbench's own reader — once with cards, once without — and requires the
+    /// images to be byte-identical. The control pair runs first, because "these
+    /// two differ" and "these two match" both mean nothing if one input does not
+    /// render deterministically.
+    func testWorkbenchIgnoresKeyPoints() throws {
+        let output = try researchTestDirectory()
+            .appendingPathComponent("workbench-ignores-brief", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+        func report(withCards: Bool) -> BurstResearch {
+            var report = BurstResearch(
+                summary: "两家媒体确认新品将于十月发布。",
+                overview: "公司先发布预告，随后两家媒体分别确认发布时间。\n\n渠道随即开始备货。"
+            )
+            report.timeline = [
+                TimelineNode(date: "2026-10-01", title: "发布预告", detail: "公司发布新品预告。")
+            ]
+            report.limitations = "谈判细节尚未得到官方确认。"
+            if withCards {
+                report.brief = [
+                    BriefItem(label: "发布时间", text: "十月发布，渠道已开始备货。", angle: .next),
+                    BriefItem(label: "媒体确认", text: "两家媒体分别确认。", angle: .cause),
+                ]
+            }
+            return report
+        }
+
+        let size = NSSize(width: 760, height: 640)
+
+        let controlA = try render(
+            state: "workbench-brief-control-a", report: report(withCards: false),
+            theme: .modern, size: size, output: output
+        )
+        let controlB = try render(
+            state: "workbench-brief-control-b", report: report(withCards: false),
+            theme: .modern, size: size, output: output
+        )
+        XCTAssertEqual(controlA, controlB, "the workbench render is not deterministic")
+
+        let withCards = try render(
+            state: "workbench-brief-present", report: report(withCards: true),
+            theme: .modern, size: size, output: output
+        )
+
+        XCTAssertEqual(
+            withCards, controlA,
+            "the workbench drew the key points: its presentation must ignore them"
+        )
+    }
+
+    /// The popup is the opposite: the cards are the point, so they must reach
+    /// pixels. Same differential, inverted expectation.
+    func testPopupDrawsKeyPoints() throws {
+        let output = try researchTestDirectory()
+            .appendingPathComponent("popup-draws-brief", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+        func report(withCards: Bool) -> BurstResearch {
+            var report = BurstResearch(
+                summary: "两家媒体确认新品将于十月发布。",
+                overview: "公司先发布预告，随后两家媒体分别确认发布时间。\n\n渠道随即开始备货。"
+            )
+            report.timeline = [
+                TimelineNode(date: "2026-10-01", title: "发布预告", detail: "公司发布新品预告。")
+            ]
+            if withCards {
+                report.brief = [
+                    BriefItem(label: "发布时间", text: "十月发布，渠道已开始备货。", angle: .next),
+                    BriefItem(label: "媒体确认", text: "两家媒体分别确认。", angle: .cause),
+                ]
+            }
+            return report
+        }
+
+        let size = NSSize(width: 620, height: 560)
+
+        let controlA = try render(
+            state: "popup-brief-control-a", theme: .modern, size: size,
+            output: output, content: popupReader(report(withCards: false))
+        )
+        let controlB = try render(
+            state: "popup-brief-control-b", theme: .modern, size: size,
+            output: output, content: popupReader(report(withCards: false))
+        )
+        XCTAssertEqual(controlA, controlB, "the popup render is not deterministic")
+
+        let withCards = try render(
+            state: "popup-brief-present", theme: .modern, size: size,
+            output: output, content: popupReader(report(withCards: true))
+        )
+
+        XCTAssertNotEqual(
+            withCards, controlA,
+            "the key points never reached the popup: the only difference between "
+                + "these reports is `brief`"
+        )
+    }
+
     /// Six or twelve nodes with captions long enough to overflow a 584pt strip,
     /// plus a mix of node states so the dots differ in shape and not only hue.
     private func makePopupStripReport(nodeCount: Int, titlePad: String) -> BurstResearch {

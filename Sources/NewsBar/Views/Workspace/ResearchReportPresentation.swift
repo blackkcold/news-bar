@@ -54,6 +54,21 @@ struct ResearchReportPresentation: Sendable {
     /// its own line spacing: it shares this view, and turning this on there
     /// would restyle a host that was not part of this work.
     var splitsBodyIntoParagraphs = false
+
+    /// Whether the conclusion draws the report's key points as cards above the
+    /// prose.
+    ///
+    /// Measured on this machine, 43% of reports added two or fewer figures
+    /// beyond the source article, and the median overview is 10 lines. A reader
+    /// opening the popup should be able to see the substance without reading all
+    /// of it, which is what the cards are for. The workbench keeps the prose
+    /// only: it is a management surface, and its chapter list already gives the
+    /// same overview.
+    ///
+    /// Off by default, so a host that does not ask for it looks exactly as it
+    /// did before. A report written before `brief` existed has none, and this
+    /// draws nothing.
+    var showsBriefCards = false
     /// Which parts of the conclusion's count line this host wants. The popup
     /// asks for the evidence-only line: two of the five parts of the full line
     /// were measured to be constant or duplicated across every report on this
@@ -117,6 +132,10 @@ struct ResearchReportPresentation: Sendable {
         showsMissingSummaryInConclusion: false, usesPlainCountLine: true,
         enablesTextSelection: true, showsOverviewInConclusion: false,
         usesOverviewAsBody: true, splitsBodyIntoParagraphs: true,
+        // Key points above the prose. The popup is the reading surface, so it
+        // is the one host that shows them; a report without them (every record
+        // written before the field existed) simply starts with the prose.
+        showsBriefCards: true,
         countLineScope: .evidence,
         hidesConclusionHeading: true, titlePointSize: 22,
         // The unverified pill was the same value on 71 of 73 reports, so it

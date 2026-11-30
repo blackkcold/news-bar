@@ -423,7 +423,26 @@ final class WorkspaceResearchLauncher {
         }
     }
 
-    private func makeSignature(
+    /// The reuse signature for a start, built from the current settings.
+    ///
+    /// Internal rather than private so a test can assert that the prompt version
+    /// is actually read here. That is not pedantry: `ResearchReuseSignature`
+    /// already contains `promptVersion`, so a test comparing two signatures built
+    /// with different versions passes even if this method hard-codes a constant —
+    /// and then every prompt fix would silently never reach a stored report.
+    /// Verified by mutation: pinning this field to `3` leaves the whole suite
+    /// green without the test that guards it.
+    func makeSignature(
+        subjectID: String,
+        depth: ResearchDepth,
+        settings: AppSettings
+    ) -> ResearchReuseSignature {
+        Self.makeSignature(subjectID: subjectID, depth: depth, settings: settings)
+    }
+
+    /// The same value without an instance, so the rule can be asserted without
+    /// building a launcher (which needs a store, an event store and an executor).
+    static func makeSignature(
         subjectID: String,
         depth: ResearchDepth,
         settings: AppSettings

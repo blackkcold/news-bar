@@ -49,6 +49,50 @@ enum TopicFingerprint {
         return Double(intersection) / Double(union)
     }
 
+    /// How much of `topic` is present in `text`, as a share of the *topic's*
+    /// own tokens. Asymmetric on purpose: `similarity` answers "are these the
+    /// same story", which two long headlines both dilute; this answers "is this
+    /// page about the story at all", which a long page should not be punished
+    /// for.
+    static func coverage(of topic: String, in text: String) -> Double {
+        let topicTokens = tokens(in: normalized(topic))
+        guard !topicTokens.isEmpty else { return 0 }
+        let textTokens = tokens(in: normalized(text))
+        guard !textTokens.isEmpty else { return 0 }
+        return Double(topicTokens.intersection(textTokens).count) / Double(topicTokens.count)
+    }
+
+    /// Whether a page is about `topic` for ordering purposes.
+    ///
+    /// Two shared tokens, not a coverage share. A share alone was measured and
+    /// rejected: one token out of a twelve-token topic already scores 0.083,
+    /// above any threshold that still admitted real matches, so a page sharing
+    /// only the generic word 央行 was counted as on-topic. Two tokens is what
+    /// separates the two populations on this machine:
+    ///
+    /// - sources that became evidence: median 3 shared tokens, 0.133 coverage;
+    /// - sources that were dropped: median 0.5 shared tokens, 0.015 coverage.
+    ///
+    /// Requiring ≥2 shared tokens splits them at 91.2% precision / 62.4%
+    /// recall. Requiring the coverage share instead gave 83.5% precision at the
+    /// same recall — it let the single-generic-word pages through.
+    ///
+    /// A topic with only one token cannot share two, so the floor is the topic's
+    /// own token count for very short topics. Otherwise a one-word topic would
+    /// match nothing and every page would lose its ordering.
+    static func isOnTopic(_ text: String, topic: String) -> Bool {
+        let topicTokens = tokens(in: normalized(topic))
+        guard !topicTokens.isEmpty else { return false }
+        let textTokens = tokens(in: normalized(text))
+        guard !textTokens.isEmpty else { return false }
+        let shared = topicTokens.intersection(textTokens).count
+        return shared >= min(pageRelevanceMinSharedTokens, topicTokens.count)
+    }
+
+    /// Shared tokens a page must have before it counts as on-topic. See
+    /// `isOnTopic(_:topic:)` for how the number was measured.
+    static let pageRelevanceMinSharedTokens = 2
+
     /// Fuzzy duplicate policy for automatically-created records only.
     static func shouldFuzzyMerge(
         title: String,

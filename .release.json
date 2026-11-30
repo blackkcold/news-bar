@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "发布方归并与时间胶囊可读性：同一编辑部的多个域名只算一个独立来源，胶囊标题完整显示，未证实不再占用恒定标签",
-  "summary_en": "Publisher identity and readable captions: one newsroom's domains now count as one independent source, timeline captions show their full title, and the unverified pill gives way to the reason why",
+  "summary": "报告信息量重构：报告不再比原文少——种子页首次被真正读取、抽取产出率翻倍、选页按话题相关性排序、五角度首次真正生效，弹窗首屏新增要点卡",
+  "summary_en": "Reports now carry more than the article they came from: the seed page is finally read, extraction yields more quotes per page, page selection follows topic relevance, the five angles work for the first time, and the popup leads with key points",
   "validation": ""
 }

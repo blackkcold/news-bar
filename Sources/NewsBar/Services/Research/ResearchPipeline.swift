@@ -761,9 +761,21 @@ struct ResearchPipeline: Sendable {
         }
 
         // Stage 3 — select pages.
-        let selected: [SearchHit] = incremental == nil
-            ? Array(SearchResultRanking.deduplicated(hits).prefix(profile.pageCount))
-            : []
+        //
+        // The seed article goes first. It is the one page the reader already
+        // knows they asked about, and 91% of this machine's reports never read
+        // it. `displaced` remembers which search hit gave up its slot, so a seed
+        // page that cannot be read does not cost the pass a page.
+        let selection: (selected: [SearchHit], displaced: SearchHit?) = incremental == nil
+            ? Self.promotingSeed(
+                Self.selectPages(hits, topic: title, limit: profile.pageCount),
+                seedURL: seed.url,
+                seedTitle: seed.title,
+                seedSnippet: seed.summary,
+                limit: profile.pageCount
+            )
+            : (selected: [], displaced: nil)
+        let selected = selection.selected
 
         // Stage 4 — read.
         await progress(snapshot(.reading))
@@ -797,13 +809,36 @@ struct ResearchPipeline: Sendable {
             }
         }
 
+        // The seed page did not yield text — a paywall, a script-only shell, or
+        // a page under the reader's minimum length. Read the page it displaced
+        // instead, so promoting the seed is never a net loss of one source.
+        //
+        // The substitute has to be appended to `selected`, not only read: every
+        // document below is derived from `orderedDocuments = selected.compactMap
+        // { byURL[...] }`, so a page present only in `byURL` is silently dropped
+        // — the read is paid for and thrown away, which is worse than not
+        // substituting at all.
+        var effectiveSelection = selected
+        if let displaced = selection.displaced,
+           let seedURL = seed.url,
+           !readDocuments.contains(where: { Self.isSameArticle($0.url, seedURL) }) {
+            if let document = try? await pageReader.read(
+                displaced,
+                apiKey: configuration.firecrawlAPIKey,
+                useCache: !configuration.forceRefresh
+            ) {
+                readDocuments.append(document)
+                effectiveSelection.append(displaced)
+            }
+        }
+
         var byURL: [String: ResearchDocument] = [:]
         for document in readDocuments where byURL[document.canonicalURL] == nil {
             byURL[document.canonicalURL] = document
         }
-        var orderedDocuments = selected.compactMap { byURL[$0.canonicalURL] }
-        if incremental == nil, orderedDocuments.count < selected.count {
-            for hit in selected where byURL[hit.canonicalURL] == nil {
+        var orderedDocuments = effectiveSelection.compactMap { byURL[$0.canonicalURL] }
+        if incremental == nil, orderedDocuments.count < effectiveSelection.count {
+            for hit in effectiveSelection where byURL[hit.canonicalURL] == nil {
                 let snippet = hit.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !snippet.isEmpty else { continue }
                 let document = ResearchDocument(
@@ -830,6 +865,23 @@ struct ResearchPipeline: Sendable {
                 ) {
                     merged[cached.canonicalURL] = cached
                 }
+            }
+            // A re-run must still know what the story is about. The seed page
+            // reaches this map only if the previous report cited it, which is
+            // not the common case — so a cached copy is pulled in explicitly.
+            //
+            // Cache-only on purpose: this path exists to fold in *new*
+            // materials, and a network read here would spend the budget of the
+            // update on re-fetching a page the reader already has. When the page
+            // was never read, `cachedDocument` returns nil and nothing changes.
+            // It joins the dossiers only — extraction on this path is limited to
+            // new materials, so no AI budget is touched.
+            if let seedURL = seed.url,
+               !merged.keys.contains(where: { Self.isSameArticle($0, seedURL) }),
+               let cached = await pageReader.cachedDocument(
+                   canonicalURL: ContentIdentity.canonicalURL(seedURL)
+               ) {
+                merged[cached.canonicalURL] = cached
             }
             for material in incremental.newMaterials {
                 if let reason = await checkStop() { return await fail(reason) }
@@ -982,13 +1034,30 @@ struct ResearchPipeline: Sendable {
                                 )
                             ),
                         ],
-                        maxTokens: 4_096,
+                        // 6_144, not 4_096: each page may now return three
+                        // 300-character quotes plus the JSON around them, and
+                        // a batch holds two pages. The old ceiling truncated
+                        // the tail of a productive batch, which is exactly the
+                        // kind of loss this pass exists to stop.
+                        maxTokens: 6_144,
                         temperature: 0.1
                     )
                 ) else {
                     state.partial = true
                     if state.budgetExhausted || state.aiLimitReached { break }
                     continue
+                }
+
+                // A truncated extraction reply is a *closed* JSON object cut
+                // short, so the parser returns nil and the batch disappears.
+                // Before this line nothing recorded that it happened: no
+                // partial flag, no limitation, no retry — a whole page of
+                // evidence lost without a trace, and the report looked
+                // complete. Recording it turns a silent loss into a stated one,
+                // which is the same rule the synthesis path already follows.
+                if response.truncated {
+                    state.truncated = true
+                    state.partial = true
                 }
 
                 guard let items = ResearchReportParser.evidence(from: response.text, now: now()) else {
@@ -1256,7 +1325,13 @@ struct ResearchPipeline: Sendable {
                                     )
                                 ),
                             ],
-                            maxTokens: 4_096,
+                            // The same ceiling as the first extraction pass.
+                            // 4_096 was right when a page returned at most one
+                            // quote; with two to three quotes per page plus the
+                            // JSON around them, a two-page batch overruns it and
+                            // the reply is cut mid-object — which parses as nil
+                            // and loses the whole batch silently.
+                            maxTokens: 6_144,
                             temperature: 0.1
                         )
                     ) else {
@@ -1651,6 +1726,24 @@ struct ResearchPipeline: Sendable {
         return nil
     }
 
+    /// How many quotes the synthesis call may see.
+    ///
+    /// 24 was a ceiling with no stated derivation. It was adequate while a page
+    /// returned at most one quote (0.75 measured): eight pages produced 6–12
+    /// candidates, so the gap round's follow-ups always fit. The extraction
+    /// change asks for two to three quotes per page, so the first pass alone can
+    /// now produce 24 — and the gap round's candidates are appended afterwards,
+    /// which means `prefix(24)` dropped **every** follow-up. Those follow-ups are
+    /// the more valuable half: they exist to answer the specific questions the
+    /// first pass could not, and they cost a second search each.
+    ///
+    /// 32 is 24 + the largest gap round this app can run: `gapRoundAllowance`
+    /// times two pages per call, three quotes per page, is at most eight for
+    /// deep. The order of `candidates` is never changed — the numbering here has
+    /// to match the numbering `ReportValidator.buildEvidence` assigns from the
+    /// same ordered list, or the model's E-numbers would point at other quotes.
+    static let maximumEvidenceCards = 32
+
     static func evidenceCards(from candidates: [EvidenceCandidate]) -> [ResearchPrompts.EvidenceCard] {
         var cards: [ResearchPrompts.EvidenceCard] = []
         for candidate in EvidenceIdentity.ordered(candidates) {
@@ -1665,7 +1758,7 @@ struct ResearchPipeline: Sendable {
                     publishedAt: candidate.publishedAt
                 )
             )
-            if cards.count >= 24 { break }
+            if cards.count >= Self.maximumEvidenceCards { break }
         }
         return cards
     }
@@ -1698,5 +1791,148 @@ struct ResearchPipeline: Sendable {
     static func unique<T: Hashable>(_ values: [T]) -> [T] {
         var seen: Set<T> = []
         return values.filter { seen.insert($0).inserted }
+    }
+
+    /// Puts the seed article's own page into the reading list.
+    ///
+    /// 91% of this machine's reports never read the article they were launched
+    /// from (8 of 92 records had their own seed URL in their evidence), so a
+    /// report about a story routinely described the story's context instead of
+    /// the story. The seed URL was already whitelisted for citation but was
+    /// never fetched.
+    ///
+    /// It **replaces** the last selected page rather than being added to the
+    /// list, and that is not a budget convenience: extraction runs
+    /// `extractionBatchCount` batches of two pages, which is exactly
+    /// `pageCount`, so a ninth page for a deep pass would be read and then
+    /// never extracted. Trading the weakest-ranked search hit for the article
+    /// the reader actually asked about is the right side of that trade.
+    ///
+    /// The displaced hit is returned rather than dropped. A seed page that
+    /// cannot be read at all — a paywall, a JavaScript-only shell, a page under
+    /// the reader's minimum length — would otherwise cost the pass a whole page
+    /// of research, which is the exact loss this change exists to stop. The
+    /// caller reads the substitute when the seed yields no document, so the
+    /// slot is only spent when the seed actually paid off.
+    ///
+    /// Returns the selection unchanged with no substitute when there is no seed
+    /// URL to promote.
+    static func promotingSeed(
+        _ selected: [SearchHit],
+        seedURL: String?,
+        seedTitle: String,
+        seedSnippet: String,
+        limit: Int
+    ) -> (selected: [SearchHit], displaced: SearchHit?) {
+        guard limit > 0,
+              let seedURL,
+              let parsed = URL(string: seedURL),
+              let host = parsed.host, !host.isEmpty else {
+            return (selected, nil)
+        }
+        // Already in the list: move it to the front instead of duplicating it.
+        // Search providers return the seed article often, and reading the same
+        // page twice would spend a page slot to produce identical quotes.
+        // `isSameArticle` rather than a canonical comparison: a feed link such
+        // as `?f=rss` is the same article, and the digest record that motivated
+        // this change linked exactly that way.
+        if let seedHit = selected.first(where: { Self.isSameArticle($0.url, seedURL) }) {
+            let rest = selected.filter { !Self.isSameArticle($0.url, seedURL) }
+            return (Array(([seedHit] + rest).prefix(limit)), nil)
+        }
+
+        let hit = SearchHit(
+            url: seedURL,
+            title: seedTitle,
+            snippet: seedSnippet,
+            publishedAt: nil,
+            inlineContent: nil,
+            provider: .tavily,
+            providerRank: 0
+        )
+        // Nothing to give up while the list is not full yet.
+        guard selected.count >= limit, let last = selected.last else {
+            return (Array(([hit] + selected).prefix(limit)), nil)
+        }
+        return (Array(([hit] + selected.dropLast()).prefix(limit)), last)
+    }
+
+    /// Whether two URLs point at the same article for the purpose of spending
+    /// one reading slot on it.
+    ///
+    /// `ContentIdentity.canonicalURL` keeps every query parameter except known
+    /// tracking ones, and that is right: on `/article.html?id=1` the query **is**
+    /// the article's identity, so dropping it would merge two different stories.
+    /// But feed links carry a decorative parameter instead — the digest record
+    /// that motivated this change linked as
+    /// `36kr.com/p/4091496292416134?f=rss` — and a strict canonical comparison
+    /// then treated one article as two, spending two of the pass's slots to read
+    /// the same page and produce identical quotes.
+    ///
+    /// The rule: canonical equality always counts. Beyond that, the query is
+    /// treated as decoration only when the last path component is long enough to
+    /// be an id or a slug (12 characters); a short component like `article.html`
+    /// is a container, and there the query is what distinguishes one story from
+    /// the next.
+    static func isSameArticle(_ lhs: String, _ rhs: String) -> Bool {
+        let left = ContentIdentity.canonicalURL(lhs)
+        let right = ContentIdentity.canonicalURL(rhs)
+        if left == right { return true }
+        guard let leftBare = bareArticlePath(left), let rightBare = bareArticlePath(right) else {
+            return false
+        }
+        return leftBare == rightBare
+    }
+
+    /// `scheme://host/path` when the last path component can identify an article
+    /// on its own, else nil. See `isSameArticle(_:_:)`.
+    private static func bareArticlePath(_ url: String) -> String? {
+        guard let components = URLComponents(string: url),
+              let host = components.host?.lowercased(),
+              let scheme = components.scheme?.lowercased() else { return nil }
+        let path = components.path
+        let last = path.split(separator: "/").last.map(String.init) ?? ""
+        // A length floor alone is not enough, and a 12-character one is actively
+        // wrong: `article.html`, `default.aspx`, `content.html` and
+        // `article.aspx` are all exactly 12 characters, and they are the
+        // container pages of older CMSes. Treating the query as decoration there
+        // merges `/news/article.html?id=1` with `?id=2` — two different stories —
+        // and `promotingSeed` then keeps the search hit and drops the seed, so
+        // the reader gets a report about a page they never opened.
+        //
+        // So: a page-extension component only identifies an article when it also
+        // carries a number (`/story/20261130.html`). A slug or an opaque id has
+        // no extension at all (`cm15ekqvlezeo`, `4091496292416134`) and is
+        // accepted at 12 characters.
+        let lowered = last.lowercased()
+        let containerExtensions = [".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".shtml", ".cgi"]
+        let looksLikeContainer = containerExtensions.contains { lowered.hasSuffix($0) }
+        let hasDigit = last.unicodeScalars.contains { $0.isASCII && CharacterSet.decimalDigits.contains($0) }
+        if looksLikeContainer, !hasDigit { return nil }
+        // 12 is the same floor `ReportValidator.storyPath` uses for the same
+        // reason: shorter than this is a container page or a section name, not
+        // an article id.
+        guard last.count >= 12 else { return nil }
+        return "\(scheme)://\(host)\(path)"
+    }
+
+    static func selectPages(
+        _ hits: [SearchHit],
+        topic: String,
+        limit: Int
+    ) -> [SearchHit] {
+        let ranked = SearchResultRanking.deduplicated(hits)
+        guard limit > 0 else { return [] }
+
+        var relevant: [SearchHit] = []
+        var rest: [SearchHit] = []
+        for hit in ranked {
+            if TopicFingerprint.isOnTopic(hit.title + " " + hit.snippet, topic: topic) {
+                relevant.append(hit)
+            } else {
+                rest.append(hit)
+            }
+        }
+        return Array((relevant + rest).prefix(limit))
     }
 }

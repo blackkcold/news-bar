@@ -318,6 +318,22 @@ enum WorkspaceReportDigest {
         for node in report.timeline {
             parts.append("T\u{1F}" + node.date + "\u{1F}" + node.title + "\u{1F}" + node.detail)
         }
+        // Key points are part of what the reader sees, so a report whose brief
+        // changed is a different version. Without this, a re-run that only
+        // rewrote the cards would keep the old digest, the workspace would treat
+        // the new report as unchanged, and the updated cards would never be
+        // announced.
+        for item in report.brief {
+            parts.append(
+                [
+                    "B",
+                    item.label,
+                    item.text,
+                    item.angle?.rawValue ?? "",
+                    item.evidenceIDs.sorted().joined(separator: ","),
+                ].joined(separator: "\u{1F}")
+            )
+        }
         return ContentIdentity.digest(parts.joined(separator: "\u{1E}"))
     }
 }

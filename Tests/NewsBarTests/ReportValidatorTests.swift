@@ -425,6 +425,149 @@ final class ReportValidatorTests: XCTestCase {
 
     // MARK: - Verdict
 
+    // MARK: - Angle persistence
+
+    /// The angle label has to survive validation, not just extraction.
+    ///
+    /// `EvidenceItem.angle` defaults to nil, so every `EvidenceItem(...)` rebuild
+    /// that omits it silently erases the label. Two places did: the same-URL
+    /// merge (a verified quote replacing an unverified one) and the syndication
+    /// grouping pass. Both were verified by mutation — putting `angle:` back out
+    /// of either leaves the suite green while the stored report has no labels,
+    /// which is the second reason 89.8% of this machine's reports had zero angle
+    /// coverage.
+    func testAngleSurvivesTheVerifiedQuoteRebuild() {
+        let url = "https://www.reuters.com/story"
+        let quote = "去年同期的销量是 2,840 万台，今年降至 2,400 万台。"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "销量下降", status: .supports, evidenceIDs: ["E1"], note: ""),
+        ]
+        // Same URL twice: the first candidate is unverified (its quote is not in
+        // the document), the second is, so the merge takes the verified branch
+        // and rebuilds the item.
+        let candidates = [
+            EvidenceCandidate(
+                url: url, title: "销量", quote: "这句话不在页面里。", claim: "销量下降",
+                stance: .supports, angle: .time, fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: url, title: "销量", quote: quote, claim: "销量下降",
+                stance: .supports, angle: .compare, fetchedAt: now
+            ),
+        ]
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [document(url, title: "销量", text: quote)]
+            )
+        )
+
+        XCTAssertEqual(report.evidence.count, 1, "one URL is one item")
+        XCTAssertTrue(
+            report.evidence.first?.quoteVerified == true,
+            "the fixture must take the verified branch, or this tests the wrong path"
+        )
+        XCTAssertNotNil(
+            report.evidence.first?.angle,
+            "the verified-quote rebuild dropped the angle label"
+        )
+        XCTAssertEqual(
+            report.evidence.first?.angle, .compare,
+            "the incoming label wins: it belongs to the quote that was kept"
+        )
+    }
+
+    /// A label the stored item already has must not be erased by a later
+    /// candidate that carries none.
+    ///
+    /// The fixture is the only shape that exercises `item.angle ?? existing.angle`:
+    /// the stored item is unverified but labelled, the incoming one is verified
+    /// but unlabelled. The verified branch rebuilds the item, so a bare
+    /// `angle: item.angle` would write nil over a label that was already known.
+    func testAngleIsNotErasedByAnUnlabelledDuplicate() {
+        let url = "https://www.reuters.com/story"
+        let quote = "排名方面，前五名全部是 iPhone。"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "排名靠前", status: .supports, evidenceIDs: ["E1"], note: ""),
+        ]
+        let candidates = [
+            // Unverified (its quote is not on the page) but already labelled.
+            EvidenceCandidate(
+                url: url, title: "排名", quote: "这句话不在页面里。", claim: "排名靠前",
+                stance: .supports, angle: .structure, fetchedAt: now
+            ),
+            // Verified, but the model did not label it.
+            EvidenceCandidate(
+                url: url, title: "排名", quote: quote, claim: "排名靠前",
+                stance: .supports, angle: nil, fetchedAt: now
+            ),
+        ]
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [document(url, title: "排名", text: quote)]
+            )
+        )
+
+        XCTAssertEqual(report.evidence.count, 1)
+        XCTAssertTrue(
+            report.evidence.first?.quoteVerified == true,
+            "the fixture must take the verified branch, or the merge is not exercised"
+        )
+        XCTAssertEqual(
+            report.evidence.first?.angle, .structure,
+            "an incoming item without a label must not erase the one already stored"
+        )
+    }
+
+    /// The syndication grouping pass rebuilds every grouped item. It was the
+    /// third place the label disappeared.
+    func testAngleSurvivesSyndicationGrouping() {
+        let urlA = "https://www.bbc.com/news/articles/cm15ekqvlezeo"
+        let urlB = "https://www.bbc.co.uk/news/articles/cm15ekqvlezeo"
+        let quote = "该公司确认交易已完成，金额为 12 亿美元。"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "交易完成", status: .supports, evidenceIDs: ["E1", "E2"], note: ""),
+        ]
+        let candidates = [
+            EvidenceCandidate(
+                url: urlA, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, angle: .structure, fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: urlB, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, angle: .structure, fetchedAt: now
+            ),
+        ]
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [
+                    document(urlA, title: "交易完成", text: quote),
+                    document(urlB, title: "交易完成", text: quote),
+                ]
+            )
+        )
+
+        XCTAssertEqual(
+            report.evidence.compactMap(\.syndicationGroup).count, 2,
+            "the fixture must actually group, or this tests the wrong path"
+        )
+        XCTAssertTrue(
+            report.evidence.allSatisfy { $0.angle == .structure },
+            "syndication grouping dropped the angle label"
+        )
+    }
+
     private func confirmableDraft() -> ResearchDraft {
         var draft = ResearchDraft()
         draft.summary = "两家独立媒体确认了发布。"
