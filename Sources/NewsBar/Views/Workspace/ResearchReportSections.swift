@@ -80,6 +80,15 @@ struct ResearchReportConclusionSection: View {
                 metaStrip
             }
 
+            // The verdict used to be a pill above this copy. It read
+            // "unverified" on 71 of 73 reports on this machine, so it became
+            // chrome; the pill is gone from the popup and the reason takes its
+            // place here, where it can say *why* rather than repeat *what*.
+            // The full limitation text stays in the verification chapter.
+            if presentation.showsUnverifiedReason, let reason = Self.unverifiedReason(in: report) {
+                unverifiedReasonBlock(reason)
+            }
+
             // The popup turns the verification jump link off because the fold
             // strip is the single entrance, and it then must not fall through
             // to the missing-summary strip: the two used to be an either/or
@@ -188,16 +197,98 @@ struct ResearchReportConclusionSection: View {
         key == "research.report.searchFailed" ? "wifi.exclamationmark" : "info.circle"
     }
 
+    /// The first paragraph of the report's own limitation note, when the
+    /// verdict is `unverified`.
+    ///
+    /// One paragraph, not one line. The whole note runs to six lines on this
+    /// machine, and its first paragraph is the part that names the blocker
+    /// ("no official confirmation", "reports disagree"). Lines inside that
+    /// paragraph are joined rather than cut: a model that hard-wraps a long
+    /// sentence would otherwise leave half a clause on the first screen, which
+    /// is the same failure as the truncated captions this release fixes.
+    ///
+    /// The join is language-aware because the separator differs: Chinese text
+    /// runs together, Latin text needs the space back. Both cases are covered by
+    /// `testUnverifiedReasonRejoinsHardWrappedLines`.
+    ///
+    /// Nil for every other verdict — a confirmed report has nothing to explain,
+    /// and drawing an empty block would be worse than drawing none.
+    static func unverifiedReason(in report: BurstResearch) -> String? {
+        guard report.verification?.verdict == .unverified else { return nil }
+        let note = report.limitations.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return nil }
+        let paragraph = note
+            .components(separatedBy: "\n\n")
+            .lazy
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let paragraph else { return nil }
+        return rejoinWrappedLines(paragraph)
+    }
+
+    /// Collapse the line breaks inside one paragraph without inventing a pause.
+    ///
+    /// Chinese is written without spaces, so a wrapped line joins directly;
+    /// Latin text needs the space the wrap replaced. The check is whether the
+    /// paragraph contains Han characters at all, which is stable for the two
+    /// languages this app ships in.
+    private static func rejoinWrappedLines(_ paragraph: String) -> String {
+        let lines = paragraph
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.count > 1 else { return paragraph }
+        let hasHan = paragraph.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+        }
+        return lines.joined(separator: hasHan ? "" : " ")
+    }
+
+    /// Reads as a caption under the counts, not as a warning banner: the
+    /// verdict is context for the copy above it, and a filled strip would
+    /// compete with the summary for the first screen.
+    private func unverifiedReasonBlock(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "info.circle")
+                .font(.system(size: presentation.fontSize(9.5), weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(presentation.bodyFont(10.5, isRetro: isRetro))
+                .foregroundStyle(.secondary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            L10n.string(
+                "research.verdict.unverified.reason.a11y",
+                language: settings.appLanguage,
+                L10n.string("research.verdict.unverified", language: settings.appLanguage),
+                text
+            )
+        )
+    }
+
     /// Which parts of the count line a host wants.
     ///
     /// The workbench is a management surface: it keeps every count. The popup
     /// reads like a report, and two of the five parts of the full line were
-    /// measured to be dead weight on this machine's 36 reports — "quotes
-    /// verified N/N" was 155/155 in every one of them, and `independentSources`
-    /// equalled the distinct domain count with no exception because no evidence
-    /// item ever carried a `syndicationGroup`. Both are dropped there and the
-    /// slot goes to the best source tier, which explains the verdict instead of
-    /// restating it.
+    /// measured to be dead weight on this machine's reports — "quotes verified
+    /// N/N" was 155/155 in every one of them, so the number never varied. Both
+    /// are dropped there and the slot goes to the best source tier, which
+    /// explains the verdict instead of restating it.
+    ///
+    /// The second reason used to be different: `independentSources` equalled
+    /// the distinct domain count "with no exception because no evidence item
+    /// ever carried a `syndicationGroup`". That was true when it was measured
+    /// and is not true any more — publisher identity now collapses same-newsroom
+    /// domains, and real reports do carry syndication groups. The decision still
+    /// stands, on the count above: the popup shows the source tier because a
+    /// management count is not what a reader needs on the first screen. Re-check
+    /// this if that judgement changes; do not re-derive it from the old reason.
     enum MetaScope {
         case all
         case evidence

@@ -255,6 +255,64 @@ final class AgentCommandServiceTests: XCTestCase {
         )
     }
 
+    /// A drain already suspended inside `await` must not answer into a root that
+    /// now belongs to someone else.
+    ///
+    /// This is the CI failure that the suite never reproduced locally. Two facts
+    /// combine: `stop()` cannot cancel a `Task` suspended inside `handle`, and
+    /// `AgentPaths` resolves `NEWSBAR_AGENT_ROOT` at **call** time. So a stopped
+    /// service wakes up, lists whatever inbox the process points at now, and
+    /// persists its own answer there — with its own stale hooks. In CI that
+    /// surfaced as one test's research command being answered by the previous
+    /// test's stub ("R1" where "R-active" was expected), decided purely by the
+    /// order of two adjacent cases; running the same suite locally reordered
+    /// them and hid it. This drives the sequence explicitly, so the protection
+    /// no longer depends on which case runs first.
+    func testStoppedServiceDoesNotAnswerIntoASwappedRoot() throws {
+        final class EnteredBox: @unchecked Sendable {
+            var value = false
+        }
+        let entered = EnteredBox()
+        let slowStart = stubHooks { topic, depth in
+            entered.value = true
+            // Long enough to guarantee the stop below lands mid-flight.
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            return .started(recordID: "R-stale", topic: topic, depth: depth)
+        }
+
+        let first = AgentCommandService(settings: settings, research: slowStart) {}
+        first.start()
+
+        let command = AgentCommand(command: .researchStart, payload: .init(topic: "旧根的命令"))
+        try AgentFile.write(try JSONEncoder().encode(command), to: AgentPaths.commandURL(id: command.id))
+
+        let enteredDeadline = Date().addingTimeInterval(4)
+        while !entered.value, Date() < enteredDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(entered.value, "the research start never began, so nothing was mid-flight")
+
+        // The service is stopped while its handler is still suspended — exactly
+        // the window the old code left open.
+        first.stop()
+
+        // A different owner takes over the process-wide root.
+        let newRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentCommandServiceTests-new-\(UUID().uuidString)", isDirectory: true)
+        setenv("NEWSBAR_AGENT_ROOT", newRoot.path, 1)
+        try AgentPaths.ensureDirectories()
+        defer { try? FileManager.default.removeItem(at: newRoot) }
+
+        // Long enough for the stale drain to resume and, without the generation
+        // check, persist its result into the new root.
+        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: AgentPaths.resultURL(id: command.id).path),
+            "a stopped service wrote its answer into the new owner's outbox"
+        )
+    }
+
     private func waitForResult(id: String, timeout: TimeInterval) -> AgentResult? {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

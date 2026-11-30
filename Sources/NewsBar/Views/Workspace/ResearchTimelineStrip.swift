@@ -25,6 +25,35 @@ private struct ResearchTimelineStripFrameReader: View {
     }
 }
 
+/// One capsule's title, as its own view so the line budget is testable.
+///
+/// It was inline in `caption(_:)` before, and the test that guarded it could
+/// only assert the constants: reverting the view to `lineLimit(1)` while
+/// leaving `captionLineLimit` at 2 kept the suite green. Height is the only
+/// thing that actually says "a second line exists", and measuring it needs the
+/// view itself — hence this type. The width limit stays on the `Text`, not on a
+/// container: a `frame` around already-laid-out text clips the glyph without an
+/// ellipsis, which reads as a rendering fault instead of a deliberate cut.
+struct ResearchTimelineCaptionTitle: View {
+    let title: String
+    let isRetro: Bool
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold, design: isRetro ? .serif : .default))
+            .lineLimit(ResearchTimelineStrip.captionLineLimit)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: ResearchTimelineStrip.captionTextWidth, alignment: .leading)
+            // Two lines cover 91% of real titles in full. The rest still end in
+            // an ellipsis, and a title the reader cannot finish is worse than a
+            // taller row — so the full string stays reachable without expanding
+            // the detail chapters. This is the hover affordance the
+            // reading-sheet spec promised and never shipped.
+            .help(title)
+    }
+}
+
 /// The popup's timeline preview: nodes in time order, the ones that fit shown
 /// in place, the rest one sideways scroll away with a badge saying how many.
 ///
@@ -41,11 +70,25 @@ struct ResearchTimelineStrip: View {
     /// capsule happens to reach the right edge.
     private static let badgeSlotWidth: CGFloat = 40
 
-    /// Room for the caption's own title. Real report titles run 11–15 Chinese
-    /// characters; at 11pt this fits roughly 13, so the longest ones ellipsize
-    /// instead of being clipped. Three captions plus the badge and the gaps
-    /// stay inside the 584pt a 620pt window offers.
+    /// Room for the caption's own title, per line.
+    ///
+    /// The caption is two lines tall (see `captionLineLimit`), which is what
+    /// makes the width workable: measured over 255 real timeline nodes on this
+    /// machine, titles have a median of 14 Chinese characters and 72% of them
+    /// exceed 118pt on a single line. Two lines take that to 91% shown in full,
+    /// and the remaining 9% get a hover tip rather than a silent cut.
+    ///
+    /// The width itself is unchanged because three captions plus the badge have
+    /// to stay inside the 584pt a 620pt window offers: widening the caption to
+    /// 145pt (which would take two lines to 98%) pushes that row over budget,
+    /// and a third caption cut by the viewport edge reads as a broken layout.
     static let captionTextWidth: CGFloat = 118
+
+    /// Two lines, not one. A single line shows 28% of real titles in full and
+    /// ellipsizes the other 72%, which is the opposite of the rule this reader
+    /// follows — the preview is allowed to be shorter than the detail chapter,
+    /// but not to misrepresent the title it is pointing at.
+    static let captionLineLimit = 2
 
     let preview: ResearchTimelinePreview
     /// Called with the node id when a caption is clicked. Opening the detail
@@ -91,6 +134,76 @@ struct ResearchTimelineStrip: View {
         preview.nodes.count > ResearchTimelinePreview.visibleCount
     }
 
+    /// How wide the leading fade should be, as a fraction of the viewport.
+    ///
+    /// Zero when nothing is hidden. Otherwise it grows with the amount of
+    /// content actually scrolled past the edge, reaching its full 4.5% band
+    /// after about 40pt.
+    ///
+    /// A fixed band with a boolean switch was the first implementation, and it
+    /// had a visible artefact: the band is ~26pt at 584pt wide, so the moment
+    /// the threshold was crossed the first fully visible caption went from
+    /// about a third opacity to full in one step — an edge that "blinks" while
+    /// the reader drags. Tying the band to the hidden distance keeps the
+    /// gradient's far edge over content that really is leaving, so the ramp
+    /// arrives and departs continuously.
+    private var leadingFadeFraction: CGFloat {
+        guard viewportWidth > 0 else { return 0 }
+        let hidden = frames.values.reduce(CGFloat(0)) { widest, frame in
+            max(widest, -frame.minX)
+        }
+        guard hidden > 0.5 else { return 0 }
+        return Self.leadingFadeWidth * min(hidden / 40, 1)
+    }
+
+    /// The maximum width of the leading fade, as a fraction of the viewport.
+    private static let leadingFadeWidth: CGFloat = 0.045
+
+    /// Whether any caption is scrolled past the left edge.
+    ///
+    /// The strip opens on the importance window, which is often in the middle,
+    /// so the leftmost thing a reader sees can be a caption cut in half. This
+    /// was measured on the 620pt popup: the first capsule and its date were
+    /// both sliced at x=0. The right edge already faded to say "the row
+    /// continues", so the same situation read as a rendering fault on one side
+    /// and as intent on the other.
+    private var hasHiddenLeading: Bool { leadingFadeFraction > 0 }
+
+    /// The horizontal fade, drawn only where something is actually cut.
+    ///
+    /// A static leading fade would dim the first caption when the strip sits at
+    /// its start and nothing is hidden, which is a worse artefact than the
+    /// clipping it replaces. Each edge therefore depends on its own condition:
+    /// the leading fade on content scrolled off the left, the trailing one on
+    /// content still beyond the right.
+    ///
+    /// Always at least two stops. A single-stop `LinearGradient` has no
+    /// interval to interpolate across, so the fully-visible case — the common
+    /// one — would hand the mask an undefined ramp instead of "show
+    /// everything". The two-stop fallback states that intent explicitly.
+    private var maskStops: [Gradient.Stop] {
+        let solid: [Gradient.Stop] = [
+            .init(color: .black, location: 0),
+            .init(color: .black, location: 1),
+        ]
+        guard hasHiddenLeading || overflowCount > 0 else { return solid }
+
+        var stops: [Gradient.Stop] = []
+        if hasHiddenLeading {
+            stops.append(.init(color: .clear, location: 0))
+            stops.append(.init(color: .black, location: leadingFadeFraction))
+        } else {
+            stops.append(.init(color: .black, location: 0))
+        }
+        if overflowCount > 0 {
+            stops.append(.init(color: .black, location: 0.9))
+            stops.append(.init(color: .clear, location: 1))
+        } else {
+            stops.append(.init(color: .black, location: 1))
+        }
+        return stops
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             HStack(spacing: 6) {
@@ -109,18 +222,21 @@ struct ResearchTimelineStrip: View {
                 .coordinateSpace(name: Self.space)
                 .onPreferenceChange(ResearchTimelineStripFrameKey.self) { frames = $0 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+                // Opens on the importance window, which is what leaves the
+                // neighbouring caption peeking in from the left. That peek is
+                // the intended "the row continues" cue, not a layout fault —
+                // the leading fade in `maskStops` is what makes it read that
+                // way. A 620pt snapshot confirmed the jump lands where it
+                // should: the chosen window is fully visible and the node
+                // before it is the only thing cut.
                 .onAppear { scrollToImportanceWindow(proxy) }
                 // A capsule that does not fit is cut by the viewport edge, and a
                 // glyph sliced down the middle reads as a broken layout. The
-                // fade says "the row continues" instead, and it disappears once
-                // the strip reaches its end where nothing is being cut.
+                // fade says "the row continues" instead, and each edge fades
+                // only when something is actually hidden behind it.
                 .mask(alignment: .leading) {
                     LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black, location: overflowCount > 0 ? 0.9 : 1),
-                            .init(color: .clear, location: 1),
-                        ],
+                        stops: maskStops,
                         startPoint: .leading,
                         endPoint: .trailing
                     )
@@ -166,18 +282,15 @@ struct ResearchTimelineStrip: View {
             onSelect(node.id)
         } label: {
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 5) {
+                // Top-aligned, not centered: the caption is two lines tall, and a
+                // vertically centered dot lands between them, reading as a bullet
+                // for the second line instead of a marker for the title.
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
                     stateDot(node.state)
-                    // The width limit belongs on the text, not on the HStack:
-                    // a `frame` on the container clips the already-laid-out
-                    // string, which produces a chopped glyph with no ellipsis
-                    // and reads as a rendering fault. Constraining the `Text`
-                    // itself is what makes `truncationMode(.tail)` apply.
-                    Text(node.node.title)
-                        .font(.system(size: 11, weight: .semibold, design: isRetro ? .serif : .default))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: Self.captionTextWidth, alignment: .leading)
+                    ResearchTimelineCaptionTitle(
+                        title: node.node.title,
+                        isRetro: isRetro
+                    )
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)

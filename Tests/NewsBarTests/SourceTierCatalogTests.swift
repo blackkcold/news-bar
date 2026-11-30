@@ -100,10 +100,15 @@ final class SourceTierCatalogTests: XCTestCase {
         }
     }
 
-    /// The official measurement bodies count too, and one of them could not be
-    /// caught by the suffix rules: `.ac.cn` is not in the academic list (which
-    /// covers `.edu.cn`, `.edu` and `.ac.uk`), so CAICT — the institute that
-    /// publishes China's telecom statistics — was graded as an unknown domain.
+    /// The measurement bodies count, and one of them could not be caught by the
+    /// suffix rules: `.ac.cn` is not in the academic list (which covers
+    /// `.edu.cn`, `.edu` and `.ac.uk`), so CAICT — the institute that publishes
+    /// China's telecom statistics — was graded as an unknown domain.
+    ///
+    /// The association is a different kind of entry and is asserted separately:
+    /// it is tier 1 because its tally is the number of record, not because it
+    /// measures anything. Calling it an "official measurement body" would be
+    /// the exact misreading the catalog comment warns against.
     func testOfficialMeasurementBodiesAreTierOne() {
         let caict = SourceTierCatalog.info(for: "https://www.caict.ac.cn/kxyj/qwfb/")
         XCTAssertEqual(caict.tier, .primary)
@@ -132,6 +137,39 @@ final class SourceTierCatalogTests: XCTestCase {
             XCTAssertNotEqual(info.tier, .primary, url)
             XCTAssertFalse(info.isKnown, url)
         }
+    }
+
+    /// The tier-1 set must equal the reviewed list, not merely contain it.
+    ///
+    /// Every other test in this file asks "is domain X tier 1". That shape can
+    /// never fail when a domain is *added*: I verified that putting
+    /// `researchandmarkets.com` — a report reseller — into the tier-1 block left
+    /// the whole suite green. Tier 1 changes what a report is allowed to
+    /// conclude, so an addition has to be a conscious act with a test change
+    /// next to it, not something a future edit can slip in.
+    func testTierOneSetIsExactlyTheReviewedList() {
+        let expected: Set<String> = [
+            // Wire services and official newsrooms.
+            "xinhuanet.com", "news.cn", "people.com.cn", "cctv.com",
+            "chinanews.com.cn", "reuters.com", "apnews.com", "afp.com",
+            "bbc.com", "bbc.co.uk", "who.int", "un.org",
+            // Primary research houses that run their own measurement.
+            "counterpointresearch.com", "idc.com", "canalys.com", "gartner.com",
+            "omdia.com", "techinsights.com", "strategyanalytics.com",
+            "trendforce.com", "gfk.com", "nielsen.com", "nielseniq.com",
+            "circana.com", "kantar.com", "ipsos.com", "euromonitor.com",
+            "forrester.com", "sensortower.com",
+            "caict.ac.cn", "cnnic.net.cn", "questmobile.com.cn", "analysys.cn",
+            "iresearch.com.cn", "ccidconsulting.com", "cinno.com.cn",
+            "sigmaintell.com",
+            // Associations whose tally is the number of record.
+            "caam.org.cn", "cpcaauto.com",
+        ]
+        let actual = SourceTierCatalog.cataloguedDomains(at: .primary)
+        XCTAssertEqual(
+            actual, expected,
+            "unexpected: \(actual.subtracting(expected).sorted()) · missing: \(expected.subtracting(actual).sorted())"
+        )
     }
 
     func testUniversitySuffixIsTierTwo() {

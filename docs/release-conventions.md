@@ -90,21 +90,24 @@ NewsBar vX.Y.Z
 
 ## 发版流程
 
+顺序是硬约束，不是约定：`scripts/build.sh` 与 `scripts/release.sh` 都会校验
+**分支为 `release/*` + 工作区干净 + `v$VERSION` tag 存在且指向 HEAD**，任何一条不满足
+就立即退出。因此 tag 必须打在「将被发布的那个提交」上，构建只能在打 tag 之后进行。
+（本文档曾经把构建写在提交与打 tag 之前，还要求在 `main` 上构建——照着做会在
+`build.sh` 上撞两次硬停。已按脚本实际行为更正。）
+
 ```bash
 # 1. 从 main 创建发版分支
 git switch main
 git pull --ff-only origin main
 git switch -c release/vX.Y.Z
 
-# 2. 更新 version.txt、RELEASE_NOTES.md、README.md 与相关项目文档
+# 2. 更新 version.txt、RELEASE_NOTES.md、.release.json 的 summary 与相关项目文档
 # RELEASE_NOTES.md 在顶部添加新版本，内容与 GitHub Release Body 保持同步
+# .release.json 的 summary 会成为发版提交的标题后缀，必须写本版内容
 
-# 3. 测试并使用项目官方脚本打包
+# 3. 先跑测试（此时还没有 tag，不能跑 build.sh）
 swift test
-bash scripts/build.sh
-bash scripts/appcast.sh
-# 验收：codesign --verify --deep --strict、hdiutil verify、SHA256 一致、
-#      appcast 版本号与 EdDSA 签名有效
 
 # 4. 提交并推送 release 分支
 git add <本次发版文件>
@@ -122,18 +125,24 @@ EOF
 )"
 
 # 查看 CI；失败时在 release 分支修复并重新等待
+# 注意 DashboardReaderPresentationRenderingTests 有计时抖动：同一 SHA 的 push run
+# 通过而 PR run 失败时先重跑失败 job，不要改代码去迁就它。
 gh pr checks --watch
 gh pr merge --merge --delete-branch=false
 
-# 6. 在合并后的 main 创建 annotated tag 并推送
-git switch main
+# 6. 在 release 分支上把合并提交取过来，然后打 tag
+#    不能切到 main：build.sh 拒绝非 release/* 分支，而 main 可能被另一个 worktree 占用
 git pull --ff-only origin main
 git tag -a vX.Y.Z -m "vX.Y.Z — 副标题"
 git push origin vX.Y.Z
+# 校验 tag 与 HEAD 一致，不一致时 build.sh 会拒绝
+[ "$(git rev-list -n1 vX.Y.Z)" = "$(git rev-parse HEAD)" ] || echo "tag 不在 HEAD 上"
 
-# 7. 在 tag 对应提交上再次使用官方脚本构建并生成 appcast
+# 7. 在 tag 对应提交上构建并生成 appcast（必须在打 tag 之后）
 bash scripts/build.sh
 bash scripts/appcast.sh
+# 验收：codesign --verify --deep --strict、hdiutil verify、SHA256 一致、
+#      appcast 版本号与 EdDSA 签名有效
 
 # 8. 创建 GitHub Release，上传 DMG / SHA256 / appcast.xml / delta
 bash scripts/release.sh

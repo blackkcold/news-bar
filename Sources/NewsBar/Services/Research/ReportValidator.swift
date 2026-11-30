@@ -181,7 +181,7 @@ enum ReportValidator {
         )
         let (mergedEvidence, idRemap) = mergeSameURL(evidence)
         let groupedEvidence = assignSyndicationGroups(mergedEvidence, documents: input.documents)
-        let independentDomains = independentDomainSet(groupedEvidence)
+        let independentPublishers = independentPublisherSet(groupedEvidence)
 
         /// Everything each cited page said, before `mergeSameURL` folded the
         /// page down to one row. The title-figure check needs this: a figure can
@@ -331,7 +331,7 @@ enum ReportValidator {
         var verification = computeVerification(
             evidence: groupedEvidence,
             claims: claims,
-            independentDomainSet: independentDomains,
+            independentPublisherSet: independentPublishers,
             notOnline: notOnline || input.pagesRead == 0
         )
         verification.conflicts = uniqueNonEmpty(input.draft.conflicts)
@@ -492,9 +492,29 @@ enum ReportValidator {
         return .unclear
     }
 
-    /// Two differently-domained pages with the same normalized title and ≥0.9
-    /// body similarity are treated as one syndicated story. Without both page
-    /// bodies the pair is left independent: guessing would undercount sources.
+    /// Two evidence items are one syndicated story in either of two ways.
+    ///
+    /// 1. **One publisher, one path.** `bbc.com/news/articles/cm15ekqvlezeo` and
+    ///    `bbc.co.uk/news/articles/cm15ekqvlezeo` are the same article served by
+    ///    the same newsroom on two domains. This is a string comparison, not a
+    ///    guess, so it needs no page text — which matters because both real
+    ///    duplicates found on this machine were snippet-only.
+    /// 2. **Different publishers, same story.** The original rule: equal
+    ///    normalized titles plus ≥0.9 body similarity. Kept because two
+    ///    newsrooms running one wire story is the case this feature exists for.
+    ///
+    /// The body comparison now requires both sides to be **full text**. A
+    /// snippet is a sentence or two, and one shared sentence is enough to make
+    /// two independently written articles look 90% identical; the same
+    /// reasoning already governs commentary attribution, which refuses to judge
+    /// a speaker from a snippet.
+    ///
+    /// Removing the title gate was considered and rejected: the two confirmed
+    /// duplicates both had *equal* titles and were still unmerged, so the gate
+    /// was never what blocked them — the snippet body was. Dropping it would
+    /// have merged different articles that merely quote the same wire copy
+    /// (nine such pairs exist in this machine's reports) without fixing either
+    /// defect.
     private static func assignSyndicationGroups(
         _ evidence: [EvidenceItem],
         documents: [String: ResearchDocument]
@@ -505,17 +525,33 @@ enum ReportValidator {
 
         for i in output.indices {
             guard groupByIndex[i] == nil else { continue }
-            let leftDoc = documents[output[i].canonicalURL]
-            let leftTitle = TopicFingerprint.normalized(output[i].title)
-            guard !leftTitle.isEmpty, let leftDoc else { continue }
+            let left = output[i]
+            let leftTitle = TopicFingerprint.normalized(left.title)
+            let leftPublisher = publisherKey(for: left)
+            let leftPath = storyPath(left.url)
 
             for j in output.indices where j > i {
                 guard groupByIndex[j] == nil else { continue }
                 let right = output[j]
-                guard right.domain != output[i].domain else { continue }
-                guard TopicFingerprint.normalized(right.title) == leftTitle else { continue }
-                guard let rightDoc = documents[right.canonicalURL] else { continue }
-                guard textSimilarity(leftDoc.text, rightDoc.text) >= 0.9 else { continue }
+                // Same registrable domain is already folded by `mergeSameURL`.
+                guard right.domain != left.domain else { continue }
+
+                let sameStoryByPath = !leftPath.isEmpty
+                    && leftPublisher == publisherKey(for: right)
+                    && leftPath == storyPath(right.url)
+
+                let sameStoryByBody: Bool = {
+                    guard !leftTitle.isEmpty,
+                          TopicFingerprint.normalized(right.title) == leftTitle,
+                          let leftDoc = documents[left.canonicalURL],
+                          let rightDoc = documents[right.canonicalURL],
+                          leftDoc.isFullText,
+                          rightDoc.isFullText
+                    else { return false }
+                    return textSimilarity(leftDoc.text, rightDoc.text) >= 0.9
+                }()
+
+                guard sameStoryByPath || sameStoryByBody else { continue }
                 let group = "SYN-\(nextGroup)"
                 if groupByIndex[i] == nil {
                     groupByIndex[i] = group
@@ -545,6 +581,41 @@ enum ReportValidator {
         return output
     }
 
+    /// The identifier a URL carries for one story, when it has one.
+    ///
+    /// Only used between two domains of the *same* publisher, which is what
+    /// makes it safe: a shared identifier is a coincidence across newsrooms and
+    /// a fact within one. Even so, it is deliberately narrow — the **last path
+    /// component**, not the whole path, and it must be at least 12 characters.
+    ///
+    /// The first version of this compared the whole path and would have merged
+    /// every article on a query-driven site: `bbc.com/news/article.html?id=A`
+    /// and `bbc.co.uk/news/article.html?id=B` share the path but are different
+    /// stories, and the query is dropped on purpose (publisher-specific
+    /// parameters such as `?syn-25a6b1a6=1` would otherwise make the same page
+    /// compare unequal). Requiring a long final component — a slug or an id —
+    /// rejects container paths like `/news/articles` while still catching
+    /// `/news/articles/cm15ekqvlezeo`.
+    ///
+    /// Returning an empty string means "no opinion", never "matches".
+    static func storyPath(_ rawURL: String) -> String {
+        guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return "" }
+        let last = url.path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .last
+            .map(String.init) ?? ""
+        // Strip the extension so `article.html` and `article` agree, then demand
+        // a slug-length identifier.
+        let identifier = (last as NSString).deletingPathExtension
+        guard identifier.count >= 12 else { return "" }
+        // A bare word is a container page, not a story id.
+        guard identifier.contains(where: { $0.isNumber }) || identifier.count >= 20 else {
+            return ""
+        }
+        return identifier.lowercased()
+    }
+
     private static func textSimilarity(_ lhs: String, _ rhs: String) -> Double {
         let left = trigrams(String(lhs.prefix(3_000)))
         let right = trigrams(String(rhs.prefix(3_000)))
@@ -568,15 +639,37 @@ enum ReportValidator {
         return output
     }
 
-    private static func independentDomainSet(_ evidence: [EvidenceItem]) -> Set<String> {
+    /// The key one evidence item counts under when independence is measured.
+    ///
+    /// It is the **publisher**, not the registrable domain: `bbc.com` and
+    /// `bbc.co.uk` are one newsroom, and counting them as two let a single
+    /// outlet supply the second independent supporter a `confirmed` verdict
+    /// requires. Items with no domain fall back to their canonical URL, which is
+    /// what the domain-based counting did — such an item is its own publisher.
+    ///
+    /// Every counting function below goes through this one accessor. They used
+    /// to each read `item.domain` directly, and a change applied to some of
+    /// them but not all would leave two functions comparing sets in different
+    /// key spaces: `tier12Independent` would silently drop to zero and demote
+    /// every confirmed report to strength 1 without failing a single test.
+    private static func publisherKey(for item: EvidenceItem) -> String {
+        guard !item.domain.isEmpty else { return item.canonicalURL }
+        return PublisherCatalog.publisher(for: item.domain)
+    }
+
+    private static func independentPublisherSet(_ evidence: [EvidenceItem]) -> Set<String> {
         var representatives: [String: String] = [:]
         var ungrouped: Set<String> = []
         for item in evidence {
-            let domain = item.domain.isEmpty ? item.canonicalURL : item.domain
+            // Both branches must key on the publisher. Updating only the
+            // grouped branch would let one publisher appear twice — once as a
+            // syndication representative and once as an ungrouped item — which
+            // is worse than the plain domain count it replaced.
+            let key = publisherKey(for: item)
             if let group = item.syndicationGroup {
-                if representatives[group] == nil { representatives[group] = domain }
+                if representatives[group] == nil { representatives[group] = key }
             } else {
-                ungrouped.insert(domain)
+                ungrouped.insert(key)
             }
         }
         return ungrouped.union(representatives.values)
@@ -623,21 +716,21 @@ enum ReportValidator {
             // by tier-3/4 sources can no longer borrow another claim's tier-1
             // domain, and a hallucinated quote cannot support anything.
             let claimEvidence = evidence.filter { ids.contains($0.id) && $0.quoteVerified }
-            let supportDomains = independentDomains(for: claimEvidence, stance: .supports)
-            let refuteDomains = independentDomains(for: claimEvidence, stance: .refutes)
-            let tier12Support = tier12Domains(claimEvidence, stance: .supports)
-            let tier12Refute = tier12Domains(claimEvidence, stance: .refutes)
+            let supportPublishers = independentPublishers(for: claimEvidence, stance: .supports)
+            let refutePublishers = independentPublishers(for: claimEvidence, stance: .refutes)
+            let tier12Support = tier12Publishers(claimEvidence, stance: .supports)
+            let tier12Refute = tier12Publishers(claimEvidence, stance: .refutes)
 
             let status: EvidenceStance?
             if ids.isEmpty || claimEvidence.isEmpty {
                 status = nil
-            } else if tier12Refute.count >= 2, tier12Support.isEmpty, supportDomains.isEmpty {
+            } else if tier12Refute.count >= 2, tier12Support.isEmpty, supportPublishers.isEmpty {
                 status = .refutes
-            } else if tier12Support.count >= 1, tier12Refute.isEmpty, supportDomains.count >= 2 {
+            } else if tier12Support.count >= 1, tier12Refute.isEmpty, supportPublishers.count >= 2 {
                 status = .supports
-            } else if !supportDomains.isEmpty, !refuteDomains.isEmpty {
+            } else if !supportPublishers.isEmpty, !refutePublishers.isEmpty {
                 status = .unclear
-            } else if supportDomains.isEmpty, refuteDomains.isEmpty {
+            } else if supportPublishers.isEmpty, refutePublishers.isEmpty {
                 status = nil
             } else {
                 status = .unclear
@@ -652,7 +745,7 @@ enum ReportValidator {
         }
     }
 
-    private static func independentDomains(
+    private static func independentPublishers(
         for evidence: [EvidenceItem],
         stance: EvidenceStance
     ) -> Set<String> {
@@ -663,12 +756,12 @@ enum ReportValidator {
                 guard !groupsSeen.contains(group) else { continue }
                 groupsSeen.insert(group)
             }
-            output.insert(item.domain.isEmpty ? item.canonicalURL : item.domain)
+            output.insert(publisherKey(for: item))
         }
         return output
     }
 
-    private static func tier12Domains(
+    private static func tier12Publishers(
         _ evidence: [EvidenceItem],
         stance: EvidenceStance
     ) -> Set<String> {
@@ -679,7 +772,7 @@ enum ReportValidator {
                 guard !groupsSeen.contains(group) else { continue }
                 groupsSeen.insert(group)
             }
-            output.insert(item.domain.isEmpty ? item.canonicalURL : item.domain)
+            output.insert(publisherKey(for: item))
         }
         return output
     }
@@ -689,23 +782,23 @@ enum ReportValidator {
     private static func computeVerification(
         evidence: [EvidenceItem],
         claims: [ClaimCheck],
-        independentDomainSet: Set<String>,
+        independentPublisherSet: Set<String>,
         notOnline: Bool
     ) -> VerificationReport {
         var verification = VerificationReport()
         verification.claims = claims
-        verification.independentSources = independentDomainSet.count
+        verification.independentSources = independentPublisherSet.count
 
         // Only verified evidence actually cited by a claim may shape the
         // verdict; uncited tier-1 pages must not upgrade an unrelated claim.
         let citedIDs = Set(claims.flatMap(\.evidenceIDs))
         let citedEvidence = evidence.filter { citedIDs.contains($0.id) && $0.quoteVerified }
 
-        let supportDomains = independentDomains(for: citedEvidence, stance: .supports)
-        let refuteDomains = independentDomains(for: citedEvidence, stance: .refutes)
-        let tier12Support = tier12Domains(citedEvidence, stance: .supports)
-        let tier12Refute = tier12Domains(citedEvidence, stance: .refutes)
-        let otherSupport = supportDomains.subtracting(tier12Support)
+        let supportPublishers = independentPublishers(for: citedEvidence, stance: .supports)
+        let refutePublishers = independentPublishers(for: citedEvidence, stance: .refutes)
+        let tier12Support = tier12Publishers(citedEvidence, stance: .supports)
+        let tier12Refute = tier12Publishers(citedEvidence, stance: .refutes)
+        let otherSupport = supportPublishers.subtracting(tier12Support)
 
         let keyClaims = claims
         let allSupported = !keyClaims.isEmpty && keyClaims.allSatisfy { $0.status == .supports }
@@ -730,10 +823,24 @@ enum ReportValidator {
             verification.verdict = .unverified
         }
 
-        let tier12Independent = independentDomainSet.filter { domain in
+        // Counted in the same key space as `independentPublisherSet` (the
+        // parameter this function was handed, which already holds publisher
+        // keys). This loop compares against the set's own keys, so the predicate
+        // must use `publisherKey` too: reading `item.domain` here would leave
+        // unmapped domains matching and mapped ones silently missing, so the
+        // count comes out low (mutation test: 3 → 2 on a report whose two
+        // supporters are reuters and bbc) and only becomes 0 when every
+        // tier-1/2 supporter is a mapped publisher. A low count demotes
+        // strength, and this particular slip *is* covered by
+        // `testStrengthIsCountedInPublisherKeySpace`.
+        //
+        // The uncovered one is `independentPublishers(for:stance:)`: reverting
+        // it left all 28 tests green while promoting a one-newsroom report from
+        // `unverified` to `mostlyConfirmed`. That assertion lives in
+        // `testSamePublisherDifferentStoriesAreNotMerged`.
+        let tier12Independent = independentPublisherSet.filter { key in
             citedEvidence.contains { item in
-                (item.domain.isEmpty ? item.canonicalURL : item.domain) == domain
-                    && item.tier.rawValue <= 2
+                publisherKey(for: item) == key && item.tier.rawValue <= 2
             }
         }.count
         let hasPrimary = citedEvidence.contains { $0.tier == .primary }

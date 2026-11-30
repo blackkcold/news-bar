@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "一手调研机构记为一级：27 个调研机构域名入来源分级表，一手测量不再与转述同档",
-  "summary_en": "Grade primary research houses tier 1: 27 research domains added to the source tier catalog, so a first-hand measurement no longer reads as a retelling",
+  "summary": "发布方归并与时间胶囊可读性：同一编辑部的多个域名只算一个独立来源，胶囊标题完整显示，未证实不再占用恒定标签",
+  "summary_en": "Publisher identity and readable captions: one newsroom's domains now count as one independent source, timeline captions show their full title, and the unverified pill gives way to the reason why",
   "validation": ""
 }

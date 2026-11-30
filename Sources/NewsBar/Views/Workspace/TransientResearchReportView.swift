@@ -591,12 +591,20 @@ struct TransientResearchReportView: View {
     /// The three facts worth compressing into the first screen. An empty set
     /// draws no row at all rather than reserving a blank line.
     private var headerTags: [ResearchReportHeaderTag] {
-        ResearchReportHeaderTagBuilder.tags(
+        let tags = ResearchReportHeaderTagBuilder.tags(
             source: model.record?.seed.source,
             depth: model.record?.run.depth,
             verdict: model.displayedReport?.verification?.verdict,
             language: settings.appLanguage
         )
+        // The popup drops the unverified pill and says why in the conclusion
+        // instead. Measured on this machine: 71 of 73 reports carried it, so it
+        // was not a signal — it was a constant that taught readers to skip the
+        // row. The other verdicts are rare, so they keep theirs.
+        guard !ResearchReportPresentation.popup.showsUnverifiedVerdictTag else { return tags }
+        return tags.filter { tag in
+            !(tag.kind == .verdict && model.displayedReport?.verification?.verdict == .unverified)
+        }
     }
 
     /// Three candidates for the same row: all tags, then without depth, then
