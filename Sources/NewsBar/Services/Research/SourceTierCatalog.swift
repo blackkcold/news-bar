@@ -14,10 +14,13 @@ struct SourceTierInfo: Codable, Hashable, Sendable {
 /// being promoted or demoted by heuristics.
 ///
 /// **Inclusion rule for tier 1.** Tier 1 is reserved for sources that publish
-/// the number themselves, not a retelling of someone else's number. Three kinds
-/// qualify: a first party (the company, ministry or court the event is about), a
-/// wire service, and a **primary research house that conducts the measurement it
-/// publishes**.
+/// the number themselves, not a retelling of someone else's number. Four kinds
+/// qualify:
+///
+/// 1. a first party — the company, ministry or court the event is about;
+/// 2. a wire service;
+/// 3. a **primary research house that conducts the measurement it publishes**;
+/// 4. an **industry association whose tally is the count everyone quotes**.
 ///
 /// The third kind was added because a smartphone sales figure originates at
 /// Counterpoint or IDC. An unlisted domain defaults to tier 3, and
@@ -28,6 +31,15 @@ struct SourceTierInfo: Codable, Hashable, Sendable {
 /// first-hand measurement is as weak as a reblog of it. (A report that also
 /// cited independent tier-1/2 outlets could still verify before this change;
 /// the gap was specific to evidence that was first-hand but uncatalogued.)
+///
+/// The fourth kind is narrower than it sounds and is **not** "official data".
+/// Vehicle sales have no regulator table; the passenger-car association's tally
+/// is what every outlet quotes, and CAAM holds a state-granted statistics remit.
+/// Both collect figures **reported by their member manufacturers**, so they are
+/// the authoritative tally, not a measurement — the tier says "this is the
+/// number of record", not "this was measured independently". Treating them as
+/// tier 1 is a claim about provenance, and the note here is what keeps a future
+/// reader from upgrading any trade body on the same reasoning.
 ///
 /// **The grading is per domain, not per page.** This table cannot tell a
 /// research house's own report from a product page or a press-release index on
@@ -70,6 +82,19 @@ enum SourceTierCatalog {
             return SourceTierInfo(tier: .major, isKnown: true, domain: domain)
         }
         return SourceTierInfo(tier: .industry, isKnown: false, domain: domain)
+    }
+
+    /// Every domain the table names explicitly, at the given tier.
+    ///
+    /// Exposed for one purpose: a test that asserts the tier-1 set equals an
+    /// expected list. A forward test ("these domains are tier 1") cannot catch
+    /// the failure that actually matters here — someone adding a plausible
+    /// sounding aggregator to the table, which changes grading while every
+    /// existing assertion stays green. Verified: adding
+    /// `researchandmarkets.com` to tier 1 passed the whole suite before this
+    /// accessor existed.
+    static func cataloguedDomains(at tier: SourceTier) -> Set<String> {
+        Set(knownTiers.compactMap { $0.value == tier ? $0.key : nil })
     }
 
     /// eTLD+1 approximation with a small multi-part suffix table. IP addresses
@@ -163,20 +188,36 @@ enum SourceTierCatalog {
         "cinno.com.cn": .primary,
         "sigmaintell.com": .primary,
 
-        // Tier 1 — industry associations that publish the official count. For
-        // vehicle sales there is no regulator table; the association's tally is
-        // the number everyone else quotes.
+        // Tier 1 — industry associations whose tally is the number of record.
+        // For vehicle sales there is no regulator table; the association's count
+        // is what every outlet quotes. Read this as provenance, not quality:
+        // both bodies collect figures **reported by their member
+        // manufacturers**, so what is recorded here is "the authoritative
+        // tally", never "independently measured". CPCA (乘联会) is a
+        // professional association whose members report voluntarily; CAAM
+        // (中汽协) holds a state-granted statistics remit, and its figures are
+        // wholesale volumes reported by makers. Neither publishes an official
+        // regulatory number, so nothing in the UI may call them 官方数据.
         "caam.org.cn": .primary,
         "cpcaauto.com": .primary,
 
         // Deliberately not tier 1, though each is large and named like a
         // research firm. `statista.com` and `mordorintelligence.com` do run
-        // primary panels, but the numbers they publish are mostly compiled from
-        // other houses, and a domain-level entry would certify those compiled
-        // numbers too. `ihsmarkit.com` / `spglobal.com` are financial data
-        // conglomerates whose research desk analyses public filings rather than
-        // measuring. The bar here is what the domain predominantly publishes,
-        // not whether it has ever run a survey.
+        // primary panels, but a large share of what they publish is compiled
+        // from other houses, and a domain-level entry would certify those
+        // compiled numbers too. `ihsmarkit.com` / `spglobal.com` are excluded
+        // on a different ground: they genuinely do measure (PMI is a panel
+        // survey with a published methodology, and S&P Global Mobility
+        // publishes registrations for 150+ countries), but the domains are
+        // financial-information and index businesses first, and a report cited
+        // from them is far more often a price or an analyst note than a
+        // measurement. Note the tension this leaves with `omdia.com`, which is
+        // the former IHS Markit technology-research business: there the
+        // published output is predominantly its own channel check, so the
+        // domain qualifies even though its former parent does not.
+        //
+        // The bar is what the domain predominantly publishes, not whether it
+        // has ever run a survey.
 
         // Tier 2 — major national / metropolitan outlets
         "thepaper.cn": .major,

@@ -79,6 +79,26 @@ struct ResearchReportPresentation: Sendable {
     /// only a presentation that owns the title sets this.
     var titlePointSize: CGFloat? = nil
 
+    /// Whether the conclusion chapter draws a one-paragraph reason when the
+    /// verdict is `unverified`.
+    ///
+    /// The popup turns this on together with hiding the unverified pill. The
+    /// rule that authorised hiding it said the case should be explained by the
+    /// report body instead — but the conclusion chapter never drew
+    /// `limitations`, and the only chapter that did is folded away by default.
+    /// Hiding the pill without this would leave the first screen with no trust
+    /// signal at all on 97% of reports. The full text still lives in the
+    /// verification chapter; this is the first paragraph, which is the part
+    /// that names the blocker.
+    var showsUnverifiedReason = false
+
+    /// Whether the header tag row keeps the verdict pill when the verdict is
+    /// `unverified`. The popup drops it: it was the same value on 71 of 73
+    /// reports on this machine, so it stopped being a signal and became chrome
+    /// the reader learns to skip. The other verdicts keep theirs — they are
+    /// rare and each one changes what the reader should do.
+    var showsUnverifiedVerdictTag = true
+
     /// A fallback at or above this point is main reading copy; anything below
     /// is secondary or meta copy. The workbench never resolves sizes, so this
     /// threshold only affects a presentation that pins `bodyFontSize`.
@@ -98,7 +118,12 @@ struct ResearchReportPresentation: Sendable {
         enablesTextSelection: true, showsOverviewInConclusion: false,
         usesOverviewAsBody: true, splitsBodyIntoParagraphs: true,
         countLineScope: .evidence,
-        hidesConclusionHeading: true, titlePointSize: 22
+        hidesConclusionHeading: true, titlePointSize: 22,
+        // The unverified pill was the same value on 71 of 73 reports, so it
+        // stopped carrying a signal the reader could act on. It is replaced,
+        // not removed: the first paragraph of the reason renders in the
+        // conclusion so the first screen still says why nothing is confirmed.
+        showsUnverifiedReason: true, showsUnverifiedVerdictTag: false
     )
 
     /// A reader that pins its own body size stops following the system's text

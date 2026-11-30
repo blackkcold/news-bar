@@ -510,6 +510,89 @@ final class ResearchReportReaderRenderingTests: XCTestCase {
         }
     }
 
+    /// The unverified reason has to reach pixels, not just a presentation flag.
+    ///
+    /// Verified by mutation: deleting the block that draws it from the
+    /// conclusion chapter left the whole suite green, because every other test
+    /// asserts the flag or the helper's return value. The claim this release
+    /// makes to the reader — "the first screen says why nothing is confirmed" —
+    /// therefore had no test standing behind it.
+    ///
+    /// The method is a differential between two renders of the *same* report
+    /// that differ only in `limitations`. In the popup the verification chapter
+    /// is folded away, so nothing else on screen can consume that string; if the
+    /// images match, the block did not draw. A control render of the identical
+    /// report twice runs first, and it has to come out byte-equal — otherwise
+    /// "the images differ" would prove nothing.
+    func testUnverifiedReasonReachesTheFirstScreen() throws {
+        let output = try researchTestDirectory()
+            .appendingPathComponent("popup-unverified-reason", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+        func report(limitations: String) -> BurstResearch {
+            var report = BurstResearch(
+                summary: "概要一句。",
+                overview: "第一段背景说明事件经过。\n\n第二段说明影响范围。"
+            )
+            var verification = VerificationReport()
+            verification.verdict = .unverified
+            verification.strength = 0
+            verification.independentSources = 3
+            verification.claims = [
+                ClaimCheck(claim: "销量下降", status: .unclear, evidenceIDs: [], note: ""),
+            ]
+            report.verification = verification
+            report.limitations = limitations
+            report.evidence = [
+                EvidenceItem(
+                    id: "E1",
+                    url: "https://example.org/a",
+                    canonicalURL: "https://example.org/a",
+                    domain: "example.org",
+                    title: "Source",
+                    publishedAt: nil,
+                    quote: "Quote",
+                    quoteVerified: true,
+                    stance: .supports,
+                    tier: .major,
+                    syndicationGroup: nil,
+                    fetchedAt: Date(timeIntervalSince1970: 1_700_000_000)
+                )
+            ]
+            return report
+        }
+
+        let withReason = report(limitations: "缺乏官方确认，相关数字仅来自媒体报道。")
+        let withoutReason = report(limitations: "")
+        let size = NSSize(width: 620, height: 560)
+
+        // Control: rasterizing the same view twice has to be deterministic, or
+        // the differential below would pass for the wrong reason.
+        let controlA = try render(
+            state: "unverified-reason-control-a", theme: .modern, size: size,
+            output: output, content: popupReader(withoutReason)
+        )
+        let controlB = try render(
+            state: "unverified-reason-control-b", theme: .modern, size: size,
+            output: output, content: popupReader(withoutReason)
+        )
+        XCTAssertEqual(
+            controlA, controlB,
+            "two renders of one report differ, so a difference cannot prove the block drew"
+        )
+
+        let withBlock = try render(
+            state: "unverified-reason-present", theme: .modern, size: size,
+            output: output, content: popupReader(withReason)
+        )
+
+        XCTAssertNotEqual(
+            withBlock, controlA,
+            "the reason never reached the first screen: the only difference between "
+                + "these reports is `limitations`, which the folded chapters do not draw"
+        )
+    }
+
     /// Six or twelve nodes with captions long enough to overflow a 584pt strip,
     /// plus a mix of node states so the dots differ in shape and not only hue.
     private func makePopupStripReport(nodeCount: Int, titlePad: String) -> BurstResearch {

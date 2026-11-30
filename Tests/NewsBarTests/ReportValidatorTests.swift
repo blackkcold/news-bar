@@ -663,6 +663,303 @@ final class ReportValidatorTests: XCTestCase {
         XCTAssertNotEqual(report.verification?.verdict, .confirmed)
     }
 
+    // MARK: - Publisher identity
+
+    /// BBC serves one article on two domains under the same path. Before the
+    /// publisher catalog these counted as two independent sources, and a report
+    /// citing both could reach `confirmed` on one newsroom.
+    ///
+    /// The path comparison is what makes this work on snippet-only evidence:
+    /// both duplicates on this machine had no full page text, so a body
+    /// similarity check could never merge them.
+    func testSamePublisherSameStoryCountsOnce() {
+        let path = "/news/articles/cm15ekqvlezeo"
+        let urlA = "https://www.bbc.com\(path)"
+        let urlB = "https://www.bbc.co.uk\(path)"
+        let quote = "该公司确认交易已完成。"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "交易完成", status: .supports, evidenceIDs: ["E1", "E2"], note: ""),
+        ]
+        let candidates = [
+            EvidenceCandidate(
+                url: urlA, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: urlB, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, fetchedAt: now
+            ),
+        ]
+        // Snippets, not pages: the real duplicates were snippet-only, and this
+        // is the case the body-similarity path cannot solve.
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [
+                    document(urlA, title: "交易完成", text: quote, source: .snippet),
+                    document(urlB, title: "交易完成", text: quote, source: .snippet),
+                ]
+            )
+        )
+
+        XCTAssertEqual(report.evidence.compactMap(\.syndicationGroup).count, 2)
+        XCTAssertEqual(
+            report.verification?.independentSources, 1,
+            "bbc.com and bbc.co.uk are one newsroom, not two"
+        )
+        XCTAssertNotEqual(
+            report.verification?.verdict, .confirmed,
+            "one newsroom must not satisfy a two-independent-source threshold"
+        )
+    }
+
+    /// Two different articles from one publisher are still two pages, but only
+    /// one source. They must not be marked as syndicated copies either: the
+    /// evidence inspector renders "syndicated copy merged" from that flag, and
+    /// these are not copies.
+    func testSamePublisherDifferentStoriesAreNotMerged() {
+        let urlA = "https://www.bbc.com/news/articles/cm15ekqvlezeo"
+        let urlB = "https://www.bbc.co.uk/news/articles/zz99different"
+        let quote = "该公司确认交易已完成。"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "交易完成", status: .supports, evidenceIDs: ["E1", "E2"], note: ""),
+        ]
+        let candidates = [
+            EvidenceCandidate(
+                url: urlA, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: urlB, title: "另一条报道", quote: quote, claim: "交易完成",
+                stance: .supports, fetchedAt: now
+            ),
+        ]
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [
+                    document(urlA, title: "交易完成", text: quote, source: .snippet),
+                    document(urlB, title: "另一条报道", text: quote, source: .snippet),
+                ]
+            )
+        )
+
+        XCTAssertTrue(
+            report.evidence.compactMap(\.syndicationGroup).isEmpty,
+            "different stories from one publisher are not syndicated copies"
+        )
+        XCTAssertEqual(
+            report.verification?.independentSources, 1,
+            "one publisher is still one independent source"
+        )
+        // The verdict assertion is the one that matters: it is the only place
+        // that catches the key-space slip in `independentPublishers(for:stance:)`.
+        // Verified by mutation — reverting that one function to `item.domain`
+        // left all 28 tests green while it promoted exactly this scenario from
+        // `unverified` to `mostlyConfirmed` (strength 2, claim `.supports`),
+        // because `supportPublishers` regained two members and the claim passed the
+        // "two supporting sources" gate. The source count still displayed 1, so
+        // the report would have looked cautious while claiming to be mostly
+        // confirmed by one newsroom.
+        XCTAssertEqual(
+            report.verification?.verdict, .unverified,
+            "one newsroom cannot support a claim twice over"
+        )
+        XCTAssertEqual(
+            report.verification?.strength, 0,
+            "no strength may be granted on a single publisher's word"
+        )
+    }
+
+    /// A shared path across two *different* publishers is a coincidence, not a
+    /// copy. `example.com/story` and `other.com/story` are two newsrooms.
+    func testSamePathAcrossDifferentPublishersIsNotMerged() {
+        let path = "/news/articles/cm15ekqvlezeo"
+        let urlA = "https://www.reuters.com\(path)"
+        let urlB = "https://www.bbc.com\(path)"
+        let quote = "该公司确认交易已完成。"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "交易完成", status: .supports, evidenceIDs: ["E1", "E2"], note: ""),
+        ]
+        let candidates = [
+            EvidenceCandidate(
+                url: urlA, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: urlB, title: "交易完成", quote: quote, claim: "交易完成",
+                stance: .supports, fetchedAt: now
+            ),
+        ]
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [
+                    document(urlA, title: "交易完成", text: quote, source: .snippet),
+                    document(urlB, title: "交易完成", text: quote, source: .snippet),
+                ]
+            )
+        )
+
+        XCTAssertTrue(
+            report.evidence.compactMap(\.syndicationGroup).isEmpty,
+            "the path rule must only apply within one publisher"
+        )
+        XCTAssertEqual(report.verification?.independentSources, 2)
+    }
+
+    /// Xinhua's two domains are one agency; China News Service is a *different*
+    /// agency and must stay independent. Merging them would delete a source.
+    func testXinhuaIsOnePublisherButChinaNewsServiceIsNot() {
+        let quote = "访问于当日结束。"
+        let urls = [
+            "https://www.news.cn/20261118/d197bc6781384fc7ae8218c78c022ae9/c.html",
+            "https://app.xinhuanet.com/news/article.html?articleId=20261118fab1af22263a42bb9a",
+            "https://www.chinanews.com.cn/gn/2026/11-18/10733813.shtml",
+        ]
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "访问结束", status: .supports, evidenceIDs: ["E1", "E2", "E3"], note: ""),
+        ]
+        let candidates = urls.map { url in
+            EvidenceCandidate(
+                url: url, title: "访问结束", quote: quote, claim: "访问结束",
+                stance: .supports, fetchedAt: now
+            )
+        }
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: urls.map { document($0, title: "访问结束", text: quote, source: .snippet) }
+            )
+        )
+
+        XCTAssertEqual(
+            report.verification?.independentSources, 2,
+            "Xinhua's two domains collapse to one; China News Service stays its own source"
+        )
+    }
+
+    /// Two different newsrooms running one wire story are still one source, but
+    /// only provable from full pages: a shared snippet is one sentence, and one
+    /// sentence is not evidence that two articles are the same article.
+    ///
+    /// Both titles are deliberately **equal**: with different titles the title
+    /// gate would reject the pair before the body check ever ran, and this test
+    /// would pass without exercising the `isFullText` guard it exists for.
+    /// Verified by mutation — deleting that guard used to keep this test green.
+    func testSnippetBodiesNeverMergeAcrossPublishers() {
+        let quote = "公司确认新品将于十月发布。"
+        let urlA = "https://www.reuters.com/story"
+        let urlB = "https://www.bbc.com/story"
+
+        var draft = confirmableDraft()
+        draft.claims = [
+            ClaimCheck(claim: "十月发布", status: .supports, evidenceIDs: ["E1", "E2"], note: ""),
+        ]
+        let candidates = [
+            EvidenceCandidate(
+                url: urlA, title: "公司发布新品", quote: quote, claim: "十月发布",
+                stance: .supports, fetchedAt: now
+            ),
+            EvidenceCandidate(
+                url: urlB, title: "公司发布新品", quote: quote, claim: "十月发布",
+                stance: .supports, fetchedAt: now
+            ),
+        ]
+        let report = ReportValidator.validate(
+            input(
+                draft: draft,
+                candidates: candidates,
+                documents: [
+                    document(urlA, title: "公司发布新品", text: quote, source: .snippet),
+                    document(urlB, title: "公司发布新品", text: quote, source: .snippet),
+                ]
+            )
+        )
+
+        XCTAssertTrue(
+            report.evidence.compactMap(\.syndicationGroup).isEmpty,
+            "a snippet cannot prove two articles are the same article"
+        )
+        XCTAssertEqual(report.verification?.independentSources, 2)
+    }
+
+    /// The strength count has to use the same key space as the source count.
+    /// When only the set changed, this loop still compared against
+    /// `item.domain`, matched nothing, and demoted every confirmed report to
+    /// strength 1 — without failing a single test.
+    func testStrengthIsCountedInPublisherKeySpace() {
+        let report = ReportValidator.validate(
+            input(
+                draft: confirmableDraft(),
+                candidates: confirmableCandidates(),
+                documents: confirmableDocuments()
+            )
+        )
+
+        XCTAssertEqual(report.verification?.verdict, .confirmed)
+        XCTAssertEqual(
+            report.verification?.strength, 3,
+            "two independent tier-1 publishers; a key-space mismatch would read as strength 1"
+        )
+    }
+
+    /// The slug rule must reject container paths. If it compared whole paths,
+    /// a query-driven site would merge every article it publishes.
+    func testStoryPathRejectsContainerPathsAndAcceptsSlugs() {
+        XCTAssertEqual(
+            ReportValidator.storyPath("https://www.bbc.com/news/articles/cm15ekqvlezeo"),
+            "cm15ekqvlezeo"
+        )
+        XCTAssertEqual(
+            ReportValidator.storyPath("https://www.bbc.co.uk/news/articles/cm15ekqvlezeo"),
+            "cm15ekqvlezeo"
+        )
+        // Container pages share a path but are not one story.
+        XCTAssertEqual(ReportValidator.storyPath("https://a.example/news/articles"), "")
+        XCTAssertEqual(ReportValidator.storyPath("https://a.example/"), "")
+        XCTAssertEqual(ReportValidator.storyPath("https://a.example/news/article.html"), "")
+
+        // The query is dropped on purpose, and *that* is what this asserts: the
+        // same slug behind two different queries is one story. The previous
+        // version of this check used `article.html?id=1`, which returns "" only
+        // because `article` is shorter than the 12-character floor — it proved
+        // nothing about the query.
+        XCTAssertEqual(
+            ReportValidator.storyPath("https://a.example/news/cm15ekqvlezeo?id=1"),
+            ReportValidator.storyPath("https://a.example/news/cm15ekqvlezeo?id=2"),
+            "publisher-specific query parameters must not split one story"
+        )
+        XCTAssertEqual(
+            ReportValidator.storyPath("https://a.example/news/cm15ekqvlezeo?syn-25a6b1a6=1"),
+            "cm15ekqvlezeo",
+            "the tracking parameter ft.com keeps must not change the key"
+        )
+        // A real slug does differ, and that is what keeps two articles apart.
+        XCTAssertNotEqual(
+            ReportValidator.storyPath("https://a.example/news/cm15ekqvlezeo"),
+            ReportValidator.storyPath("https://a.example/news/zz99different")
+        )
+        // A bare word is a container, not an id, even when it is long enough.
+        XCTAssertEqual(
+            ReportValidator.storyPath("https://a.example/news/breaking-news-today"),
+            "",
+            "a long word without a number is a section page, not a story"
+        )
+    }
+
     func testTruncationAddsLimitation() {
         let report = ReportValidator.validate(
             input(

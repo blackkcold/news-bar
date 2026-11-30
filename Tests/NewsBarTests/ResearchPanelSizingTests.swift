@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import NewsBar
 
@@ -121,22 +122,164 @@ final class ResearchPanelSizingTests: XCTestCase {
         XCTAssertEqual(popup.sections, workspace.sections)
     }
 
+    // MARK: - Unverified verdict
+
+    /// The popup drops the unverified pill and explains the case in the body.
+    ///
+    /// The two halves have to move together. Hiding the pill alone was the
+    /// original plan, on the theory that "the body already says it" — but the
+    /// conclusion chapter never drew `limitations`, and the only chapter that
+    /// did is folded away by default, so on 97% of reports the first screen
+    /// would have carried no trust signal at all.
+    func testPopupReplacesTheUnverifiedPillWithAReason() {
+        let popup = ResearchReportPresentation.popup
+        XCTAssertFalse(popup.showsUnverifiedVerdictTag)
+        XCTAssertTrue(
+            popup.showsUnverifiedReason,
+            "hiding the pill without drawing the reason leaves the first screen silent"
+        )
+        // The workbench keeps both: it is a management surface, and its chapter
+        // list has no fold, so the pill there is not the only signal.
+        XCTAssertTrue(ResearchReportPresentation.workspace.showsUnverifiedVerdictTag)
+        XCTAssertFalse(ResearchReportPresentation.workspace.showsUnverifiedReason)
+    }
+
+    func testUnverifiedReasonIsTheFirstParagraphAndOnlyForUnverified() {
+        func report(verdict: VerificationReport.Verdict, limitations: String) -> BurstResearch {
+            var report = BurstResearch(summary: "一句话。", overview: "一段背景。")
+            var verification = VerificationReport()
+            verification.verdict = verdict
+            report.verification = verification
+            report.limitations = limitations
+            return report
+        }
+
+        let twoParagraphs = report(
+            verdict: .unverified,
+            limitations: "缺乏官方确认。\n\n其余细节仍未公布。"
+        )
+        XCTAssertEqual(
+            ResearchReportConclusionSection.unverifiedReason(in: twoParagraphs),
+            "缺乏官方确认。",
+            "only the paragraph that names the blocker belongs on the first screen"
+        )
+
+        // Every other verdict has nothing to explain; an empty block would be
+        // worse than none, so the helper returns nil rather than "".
+        let confirmed = report(verdict: .confirmed, limitations: "缺乏官方确认。")
+        XCTAssertNil(ResearchReportConclusionSection.unverifiedReason(in: confirmed))
+
+        let noNote = report(verdict: .unverified, limitations: "   ")
+        XCTAssertNil(ResearchReportConclusionSection.unverifiedReason(in: noNote))
+    }
+
+    /// A paragraph is not a line. Models hard-wrap long sentences, and cutting
+    /// at the first newline would put half a clause on the first screen — the
+    /// same defect as a truncated caption, in the one block that exists to tell
+    /// the reader why nothing is confirmed.
+    ///
+    /// Chinese rejoins with no separator; Latin text needs the space the wrap
+    /// replaced. Both are asserted here because a single-convention join is
+    /// wrong for one of the two languages this app ships.
+    func testUnverifiedReasonRejoinsHardWrappedLines() {
+        func report(_ limitations: String) -> BurstResearch {
+            var report = BurstResearch(summary: "一句话。", overview: "一段背景。")
+            var verification = VerificationReport()
+            verification.verdict = .unverified
+            report.verification = verification
+            report.limitations = limitations
+            return report
+        }
+
+        XCTAssertEqual(
+            ResearchReportConclusionSection.unverifiedReason(
+                in: report("缺乏官方确认，\n相关数字仅来自媒体报道。")
+            ),
+            "缺乏官方确认，相关数字仅来自媒体报道。",
+            "a wrapped Chinese sentence must not be cut at the newline"
+        )
+
+        XCTAssertEqual(
+            ResearchReportConclusionSection.unverifiedReason(
+                in: report("No official confirmation,\nthe figures come from press reports.")
+            ),
+            "No official confirmation, the figures come from press reports.",
+            "a wrapped Latin sentence needs the space back, not a direct join"
+        )
+
+        // A real paragraph break still ends the first screen's excerpt.
+        XCTAssertEqual(
+            ResearchReportConclusionSection.unverifiedReason(
+                in: report("缺乏官方确认。\n\n其余细节仍未公布。")
+            ),
+            "缺乏官方确认。"
+        )
+    }
+
     // MARK: - Caption width
 
-    func testCaptionTextWidthFitsARealTitleWithoutClipping() {
-        // Real titles run 11–15 Chinese characters. At 11pt a wide glyph is
-        // about 11pt, so 118pt holds roughly 10–11 of them plus the ellipsis:
-        // enough that the common title is not cut at all, and the longest ends
-        // in an ellipsis rather than a chopped glyph.
+    func testCaptionShowsARealTitleInFull() {
+        // A caption is two lines at 118pt. That is measured, not assumed: over
+        // the 255 real timeline nodes on this machine, titles have a median of
+        // 14 Chinese characters and one line at 118pt shows only 28% of them in
+        // full. Two lines take that to 91%, and the remaining 9% get a hover
+        // tip. One line was the old shape, and it ellipsized 72% of real
+        // titles — the reader could not finish the label pointing at a node.
         let width = ResearchTimelineStrip.captionTextWidth
-        let widestGlyph: CGFloat = 11
-        XCTAssertGreaterThan(width / widestGlyph, 9, "too narrow: most titles would ellipsize")
-        XCTAssertLessThan(width, 132, "wider than the old cap, which already overflowed the row")
+        let lines = CGFloat(ResearchTimelineStrip.captionLineLimit)
+        XCTAssertEqual(lines, 2, "one line ellipsizes most real titles")
 
-        // Three captions, their horizontal padding, the state dot, the spacings
-        // and the badge slot must still fit a 620pt window's 584pt of content.
+        // Capacity is width × lines. At 11pt a Chinese glyph is ~11pt wide, so
+        // 2 × 118pt holds about 21 of them — comfortably more than the 12 the
+        // synthesis prompt permits, which is what removed the contradiction
+        // where a title that followed the prompt exactly still got cut.
+        let capacity = width * lines / 11
+        XCTAssertGreaterThan(capacity, 20, "two lines must hold the prompt's 12-character budget twice over")
+        XCTAssertGreaterThan(capacity, 12, "the prompt's own 12-character limit must fit without truncating")
+
+        // The width itself must not grow: three captions, their horizontal
+        // padding, the state dot, the spacings and the badge slot have to stay
+        // inside a 620pt window's 584pt of content.
         let perCaption = width + 18 + 6 + 5
         let row = perCaption * 3 + 8 * 2 + 6 + 40
         XCTAssertLessThan(row, 584, "three captions plus the badge must fit the narrow window")
+    }
+
+    /// The two lines have to exist in the view, not only in a constant.
+    ///
+    /// The previous test asserted `captionLineLimit == 2` and the arithmetic
+    /// around it, so setting the view back to `.lineLimit(1)` while leaving the
+    /// constant alone kept the suite green — verified by mutation. Height is the
+    /// only thing that says a second line was laid out, and it can only be
+    /// measured on the view itself, which is why the title lives in
+    /// `ResearchTimelineCaptionTitle` instead of inline in the strip.
+    ///
+    /// Measured values at 118pt: one line is 14pt, two lines 28pt. The
+    /// assertion is a ratio rather than a pixel constant so it survives a font
+    /// metrics change; what it pins down is that a long title takes twice the
+    /// vertical space of a short one.
+    @MainActor
+    func testCaptionLaysOutTwoLinesForALongTitle() throws {
+        let width = ResearchTimelineStrip.captionTextWidth
+
+        func height(_ title: String) -> CGFloat {
+            let view = ResearchTimelineCaptionTitle(title: title, isRetro: false)
+                .frame(width: width, alignment: .leading)
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 200)
+            host.layoutSubtreeIfNeeded()
+            let measured = host.fittingSize.height
+            host.removeFromSuperview()
+            return measured
+        }
+
+        let single = height("发布")
+        let double = height("苹果智能眼镜细节被媒体曝光第三批供应商已开始备货")
+
+        XCTAssertGreaterThan(single, 0, "the caption rendered nothing at all")
+        XCTAssertEqual(
+            double, single * 2, accuracy: 0.5,
+            "a long title must occupy two lines; equal heights mean the view is back to one line"
+        )
     }
 }
