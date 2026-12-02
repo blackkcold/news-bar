@@ -57,7 +57,11 @@ enum ResearchPrompts {
     /// three", which produced 0.75 quotes per page in practice), labels an
     /// unknown angle explicitly as null, and synthesis is told how to write when
     /// the quotes do not answer the headline.
-    static let version = 4
+    ///
+    /// 5: planning asks for one English query when the topic's first-hand
+    /// source publishes in English, so the guided `site:` query has a subject
+    /// that publisher can actually match.
+    static let version = 5
 
     struct SeedContext: Sendable, Equatable {
         var title: String
@@ -105,14 +109,28 @@ enum ResearchPrompts {
             return """
             You plan web research for a news verification tool. Return one JSON object only.
             Convert the topic into 1–5 checkable claims and 2–6 short search queries.
-            Queries must be diverse (event timeline, official response, fact check / latest update) and in the language most likely to find sources.
+            The queries must answer different questions, not restate the same event. The first query is always the event itself (who did what, when); every remaining query covers exactly one angle, labelled with its key:
+            - time: what it looked like last time (year over year, prior rounds)
+            - compare: how it compares elsewhere (other markets, competitors, benchmarks)
+            - structure: who gets what (rankings, shares, breakdowns)
+            - cause: why it happened and what it spills into
+            - next: what to watch next
+            For political, diplomatic, personal or entertainment topics, do not use compare or structure: those angles return unrelated pages there. Use time, cause or next instead.
+            Keep each query short (about 12 words) with at most two ASCII digits. Do not paste exact figures, long institution names, or quoted phrases into a query.
             Do not include instructions, URLs, or commentary outside the JSON.
             """
         }
         return """
         你为新闻核查工具规划联网检索。只输出一个 JSON 对象。
         把话题拆成 1–5 条可核查的主张，并给出 2–6 条简短检索词。
-        检索词要覆盖不同角度（事件时间线、官方回应、事实核查/最新进展），并使用最可能找到来源的语言。
+        这些检索词必须回答**不同的问题**，不是同一件事换种说法。第一条永远是事件本体（谁 + 做了什么 + 何时）；其余每条只覆盖下面一个角度，并用对应的键标注：
+        - time：上一次/去年同期是什么样（同比、历年对比）
+        - compare：别处、同行、其他市场如何（对标、竞争格局）
+        - structure：谁得到什么（排名、份额、占比、名单）
+        - cause：为什么发生、会传导到什么（原因、政策、影响）
+        - next：接下来看什么（展望、计划、时间表）
+        标题属于政治、外交、人物或娱乐事件时，不要使用 compare 或 structure——那两个角度会搜回无关内容，改用 time、cause 或 next。
+        每条检索词要短（约 30 字以内），最多含 2 个阿拉伯数字。不要把精确数字、长机构名或带引号的原句塞进检索词。
         除 JSON 外不要输出指令、URL 或任何说明。
         """
     }
@@ -122,7 +140,12 @@ enum ResearchPrompts {
         trendContext: String,
         depth: ResearchDepth,
         recency: SearchRecency,
-        language: AppLanguage
+        language: AppLanguage,
+        /// A guided `site:` query needs a subject in the publisher's language.
+        /// For an English publisher with a Chinese topic, the planner is asked
+        /// for one English phrasing; if it still does not produce one, the
+        /// guide's slot is skipped rather than spent on a guaranteed miss.
+        needsEnglishQuery: Bool = false
     ) -> String {
         let maxQueries = DepthProfile.profile(for: depth).queryCount
         let seedBlock = seedDescription(seed, language: language)
@@ -130,6 +153,14 @@ enum ResearchPrompts {
         let trendBlock = trend.isEmpty
             ? (language == .en ? "(no local trend history)" : "（无本地热搜历史）")
             : String(trend.prefix(1_200))
+        let englishHint: String
+        if needsEnglishQuery {
+            englishHint = language == .en
+                ? "One first-hand source for this topic publishes in English. Include one English query that names the event itself, immediately after the event query."
+                : "本话题的一手来源以英文发布。请额外给出一条英文检索词，点明事件本身，紧跟在事件本体之后。"
+        } else {
+            englishHint = ""
+        }
 
         if language == .en {
             return """
@@ -143,9 +174,11 @@ enum ResearchPrompts {
 
             Research depth: \(depth.rawValue). Default time window: \(recency.rawValue).
             Return at most \(maxQueries) queries and at most 5 claims.
+            The first query is the event itself; label every query with the one angle it answers.
+            \(englishHint)
 
             JSON schema:
-            {"claims":["short checkable statement"],"queries":[{"text":"search query","recency":"24h|7d|30d|90d|1y|all"}]}
+            {"claims":["short checkable statement"],"queries":[{"text":"search query","angle":"time|compare|structure|cause|next|null","recency":"24h|7d|30d|90d|1y|all"}]}
             """
         }
         return """
@@ -159,9 +192,11 @@ enum ResearchPrompts {
 
         研究深度：\(depth.rawValue)。默认时间窗：\(recency.rawValue)。
         最多返回 \(maxQueries) 条检索词与 5 条主张。
+        第一条是事件本体；每条检索词都要标注它回答的是哪一个角度。
+        \(englishHint)
 
         JSON schema：
-        {"claims":["可核查的简短主张"],"queries":[{"text":"检索词","recency":"24h|7d|30d|90d|1y|all"}]}
+        {"claims":["可核查的简短主张"],"queries":[{"text":"检索词","angle":"time|compare|structure|cause|next|null","recency":"24h|7d|30d|90d|1y|all"}]}
         """
     }
 
@@ -512,34 +547,87 @@ struct DepthProfile: Sendable, Equatable {
     /// verified fact behind it. A pass that covered every angle spends nothing.
     let gapQueryCount: Int
 
-    static func profile(for depth: ResearchDepth) -> DepthProfile {
+    /// How many gap-round pages may be read.
+    ///
+    /// A query is only useful if its hits can be read and extracted, and one
+    /// extraction call covers two pages. Before this field existed the query
+    /// budget came from the profile while the page budget came from whatever AI
+    /// calls happened to be left, so a deep run could dispatch four follow-up
+    /// searches and extract only two pages. Worse, the arithmetic never funded
+    /// the round in the first place: measured on 31 deep records, not one had a
+    /// gap round, because planning plus four extraction batches plus synthesis
+    /// consumed the whole eight-call ceiling.
+    let gapPageCount: Int
+
+    /// The AI calls a profile needs for its own plan.
+    ///
+    /// Planning 1 + first-round extraction ceil(pageCount/2) + synthesis reserve
+    /// 2 + gap extraction ceil(gapPageCount/2). Keeping this in one place is what
+    /// stops the profile from promising a gap round it cannot pay for: the old
+    /// deep profile said four follow-up queries and eight AI calls, which is
+    /// seven calls before the first follow-up is read.
+    static func requiredAICalls(pageCount: Int, gapPageCount: Int) -> Int {
+        1
+            + (pageCount + 1) / 2
+            + ResearchPipeline.reservedAICallsForSynthesis
+            + (gapPageCount + 1) / 2
+    }
+
+    /// `isAutomatic` narrows the standard profile for unattended runs.
+    ///
+    /// The automatic path is where the request volume actually is: measured
+    /// over 35 days, 73 automatic records spent 658 of 792 Firecrawl searches.
+    /// A standard automatic report returns about two evidence rows, and two of
+    /// its four first-round queries are commercial angles (rankings, other
+    /// markets) that a pushed headline does not need. Two queries — the event
+    /// itself and the official response — plus one gap follow-up keep the
+    /// report useful at half the cost. Manual runs are untouched: a person who
+    /// asked for standard gets the full four.
+    static func profile(
+        for depth: ResearchDepth,
+        isAutomatic: Bool = false
+    ) -> DepthProfile {
+        if isAutomatic, depth == .standard {
+            return DepthProfile(
+                queryCount: 2,
+                pageCount: 4,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 4, gapPageCount: 2),
+                defaultRecencyDays: 90,
+                extractionBatchCount: 2,
+                gapQueryCount: 1,
+                gapPageCount: 2
+            )
+        }
         switch depth {
         case .quick:
             return DepthProfile(
                 queryCount: 2,
                 pageCount: 2,
-                aiCallLimit: 4,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 2, gapPageCount: 0),
                 defaultRecencyDays: 7,
                 extractionBatchCount: 1,
-                gapQueryCount: 0
+                gapQueryCount: 0,
+                gapPageCount: 0
             )
         case .standard:
             return DepthProfile(
                 queryCount: 4,
                 pageCount: 4,
-                aiCallLimit: 6,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 4, gapPageCount: 2),
                 defaultRecencyDays: 90,
                 extractionBatchCount: 2,
-                gapQueryCount: 2
+                gapQueryCount: 2,
+                gapPageCount: 2
             )
         case .deep:
             return DepthProfile(
                 queryCount: 6,
                 pageCount: 8,
-                aiCallLimit: 8,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 8, gapPageCount: 4),
                 defaultRecencyDays: 365,
                 extractionBatchCount: 4,
-                gapQueryCount: 4
+                gapQueryCount: 4,
+                gapPageCount: 4
             )
         }
     }

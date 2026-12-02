@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "报告信息量重构：报告不再比原文少——种子页首次被真正读取、抽取产出率翻倍、选页按话题相关性排序、五角度首次真正生效，弹窗首屏新增要点卡",
-  "summary_en": "Reports now carry more than the article they came from: the seed page is finally read, extraction yields more quotes per page, page selection follows topic relevance, the five angles work for the first time, and the popup leads with key points",
-  "validation": ""
+  "summary": "搜索更准也更可测：英文站改用英文主语定向检索，只接受真正过闸的一手页；栏目页与 PDF 在读之前就被挡掉；缺口轮预算与读页数配平；新增深度合同与每次运行的 counts-only 诊断。弹窗与工作台无 UI 变化。",
+  "summary_en": "Sharper, measurable research: English publishers are queried in English and only gated first-hand pages count; section pages and PDFs are rejected before a read; the gap round's query and page budgets now add up; a depth contract and a counts-only per-run diagnostic make extension measurable. No popup or workbench UI change.",
+  "validation": "2345 tests / 0 failures / 6 skipped; three real deep runs on the same topic, the final one proving a gated targeted hit (2 gated, 1 selected, tier-1 row is the Double-11 report)."
 }

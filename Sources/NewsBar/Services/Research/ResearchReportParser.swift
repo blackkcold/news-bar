@@ -8,6 +8,34 @@ struct ResearchPlan: Sendable, Equatable {
 struct PlannedQuery: Sendable, Equatable {
     var text: String
     var recency: SearchRecency?
+    /// Which of the five reader questions this query is meant to answer.
+    ///
+    /// The planner is asked to label every query with one angle, because the
+    /// extraction stage labels facts the same way. Without the label the gap
+    /// round can only dedupe by query text, so "去年 同比 对比" and "去年同期
+    /// 数据" both count as new and buy the same pages twice.
+    var angle: ResearchAngle?
+
+    /// The publisher this query is restricted to, via a `site:` operator.
+    ///
+    /// A targeted query is the only one whose hits are gated: a provider that
+    /// ignores the operator would otherwise return the same portal reprints the
+    /// pass was trying to avoid, and they would enter the page pool looking like
+    /// ordinary candidates. The gate is host plus topic, never host alone — a
+    /// strong domain still returns its own home page and off-topic articles.
+    var siteDomain: String?
+
+    init(
+        text: String,
+        recency: SearchRecency? = nil,
+        angle: ResearchAngle? = nil,
+        siteDomain: String? = nil
+    ) {
+        self.text = text
+        self.recency = recency
+        self.angle = angle
+        self.siteDomain = siteDomain
+    }
 }
 
 /// The five questions a reader actually asks about a news event. Extraction
@@ -130,7 +158,11 @@ enum ResearchReportParser {
             guard !text.isEmpty else { return nil }
             let recencyText = string(item["recency"])
             let recency = SearchRecency(rawValue: recencyText)
-            return PlannedQuery(text: text, recency: recency)
+            // An absent or unrecognised label stays nil: a query without a
+            // declared angle is still a usable query, it just cannot be counted
+            // as covering one.
+            let angle = ResearchAngle(rawValue: string(item["angle"]))
+            return PlannedQuery(text: text, recency: recency, angle: angle)
         }
         guard !claims.isEmpty || !queries.isEmpty else { return nil }
         return ResearchPlan(claims: claims, queries: queries)
