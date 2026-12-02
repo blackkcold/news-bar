@@ -88,9 +88,12 @@ struct ResearchPipeline: Sendable {
     /// question is worth asking.
     static func gapAngles(
         covered: Set<ResearchAngle>,
-        partial: Set<ResearchAngle>
+        partial: Set<ResearchAngle>,
+        topicKind: ResearchTopicKind = .general
     ) -> [ResearchAngle] {
-        ResearchAngle.allCases.filter { !covered.contains($0) || partial.contains($0) }
+        ResearchAngle.allCases.filter {
+            (!covered.contains($0) || partial.contains($0)) && topicKind.supports($0)
+        }
     }
 
     /// One query per missing question, phrased as the question rather than as a
@@ -101,6 +104,7 @@ struct ResearchPipeline: Sendable {
         angles: [ResearchAngle],
         language: AppLanguage,
         excluding earlierQueries: [String],
+        excludingAngles: Set<ResearchAngle> = [],
         limit: Int
     ) -> [PlannedQuery] {
         guard limit > 0 else { return [] }
@@ -108,10 +112,15 @@ struct ResearchPipeline: Sendable {
         var queries: [PlannedQuery] = []
 
         for angle in angles where queries.count < limit {
+            // A plan that already declared this angle is a plan that already
+            // searched for it. Text comparison alone misses the paraphrase case
+            // ("去年 同比 对比" versus "去年同期 数据"), which buys the same pages
+            // a second time.
+            guard !excludingAngles.contains(angle) else { continue }
             let text = gapQueryText(title: title, angle: angle, language: language)
             let key = normalizeQuery(text)
             guard !key.isEmpty, used.insert(key).inserted else { continue }
-            queries.append(PlannedQuery(text: text, recency: nil))
+            queries.append(PlannedQuery(text: text, recency: nil, angle: angle))
         }
         return queries
     }
@@ -445,8 +454,8 @@ struct ResearchPipeline: Sendable {
         progress: @escaping ProgressHandler
     ) async -> ResearchExecution {
         let depth = configuration.depth
-        let profile = DepthProfile.profile(for: depth)
         let origin = configuration.record.run.origin
+        let profile = DepthProfile.profile(for: depth, isAutomatic: origin.isAutomatic)
         let language = configuration.language
         let startedAt = now()
         let state = ResearchRunState()
@@ -616,9 +625,16 @@ struct ResearchPipeline: Sendable {
             plannedClaims = Array(
                 (incremental.priorReport.verification?.claims.map(\.claim) ?? []).prefix(5)
             )
-            plannedQueries = (incremental.priorReport.method?.queries ?? []).map {
-                PlannedQuery(text: $0, recency: nil)
-            }
+            plannedQueries = Array(
+                (incremental.priorReport.method?.queries ?? [])
+                    .map { PlannedQuery(text: $0, recency: nil) }
+                    // A prior deep report carries six queries. Replaying all of
+                    // them on a standard run bypassed the depth limit entirely —
+                    // the record said standard and the pass still spent six
+                    // searches. The current depth is the ceiling, not the prior
+                    // report's shape.
+                    .prefix(profile.queryCount)
+            )
             plannedQueryCount = plannedQueries.count
         } else {
             if let response = await callAI(
@@ -883,7 +899,7 @@ struct ResearchPipeline: Sendable {
                ) {
                 merged[cached.canonicalURL] = cached
             }
-            for material in incremental.newMaterials {
+            for material in incremental.newMaterials.prefix(profile.pageCount) {
                 if let reason = await checkStop() { return await fail(reason) }
                 if let cached = await pageReader.cachedDocument(
                     canonicalURL: material.canonicalURL
@@ -996,8 +1012,14 @@ struct ResearchPipeline: Sendable {
             let priorURLs = Set(incremental.priorReport.evidence.map(\.canonicalURL))
             let priorGenerated = incremental.priorReport.generatedAt ?? .distantPast
             extractionDocuments = orderedDocuments.filter { document in
-                !priorURLs.contains(document.canonicalURL)
-                    || document.fetchedAt > priorGenerated
+                // A snippet is a search-result blurb, not a page. The
+                // non-incremental path already prefers full text; this path fed
+                // the blurb straight into extraction, which let the report quote
+                // a sentence that was never on the page. A missing body is a
+                // missing source, not a licence to quote the search snippet.
+                document.isFullText
+                    && (!priorURLs.contains(document.canonicalURL)
+                        || document.fetchedAt > priorGenerated)
             }
         } else {
             let fullTextDocuments = orderedDocuments.filter(\.isFullText)
@@ -1160,9 +1182,14 @@ struct ResearchPipeline: Sendable {
            coverage.labelledFacts > 0 {
             let gapPlan = Self.gapQueries(
                 title: title,
-                angles: Self.gapAngles(covered: coverage.covered, partial: coverage.partial),
+                angles: Self.gapAngles(
+                    covered: coverage.covered,
+                    partial: coverage.partial,
+                    topicKind: ResearchTopicKind.classify(title)
+                ),
                 language: language,
                 excluding: plannedQueries.map(\.text),
+                excludingAngles: Set(plannedQueries.compactMap(\.angle)),
                 limit: profile.gapQueryCount
             )
             if !gapPlan.isEmpty {
@@ -1679,7 +1706,13 @@ struct ResearchPipeline: Sendable {
         limit: Int
     ) -> [PlannedQuery] {
         let planned = plan.queries
-            .map { PlannedQuery(text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), recency: $0.recency) }
+            .map {
+                PlannedQuery(
+                    text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    recency: $0.recency,
+                    angle: $0.angle
+                )
+            }
             .filter { !$0.text.isEmpty }
         if !planned.isEmpty {
             return Array(planned.prefix(limit))
@@ -1933,6 +1966,36 @@ struct ResearchPipeline: Sendable {
                 rest.append(hit)
             }
         }
-        return Array((relevant + rest).prefix(limit))
+        let ordered = relevant + rest
+
+        // One page per host, so six slots mean six independent sources instead
+        // of four copies of one wire story. Measured before this rule: 9 of 31
+        // deep reports drew at least half their evidence from a single domain,
+        // and every one of those was a reprint of the same article.
+        var seenHosts = Set<String>()
+        var diverse: [SearchHit] = []
+        var overflow: [SearchHit] = []
+        for hit in ordered {
+            let host = Self.host(of: hit.url)
+            if diverse.count < limit, seenHosts.insert(host).inserted {
+                diverse.append(hit)
+            } else {
+                overflow.append(hit)
+            }
+        }
+        // A topic carried by a single outlet would otherwise return fewer pages
+        // than the depth asked for; fill the remaining slots from hosts already
+        // used rather than under-reading.
+        if diverse.count < limit {
+            diverse.append(contentsOf: overflow.prefix(limit - diverse.count))
+        }
+        return Array(diverse.prefix(limit))
+    }
+
+    /// Host used only to group search hits by publisher. An unparsable URL
+    /// stays its own group: grouping it under the raw string is harmless, while
+    /// dropping it would lose a candidate page.
+    private static func host(of url: String) -> String {
+        URL(string: url)?.host?.lowercased() ?? url
     }
 }
