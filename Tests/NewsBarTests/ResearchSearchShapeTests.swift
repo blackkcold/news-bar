@@ -129,6 +129,134 @@ final class ResearchSearchShapeTests: XCTestCase {
         XCTAssertEqual(selected.count, 4, "a thin topic must not under-read")
     }
 
+    // MARK: - Demand-driven waves
+
+    /// Once the pool can fill every reading slot and contains a first-tier
+    /// publisher, another query cannot improve the page set. This is the only
+    /// place the second wave can be skipped without cancelling work in flight.
+    func testFirstRoundStopsWhenThePoolCanFillEverySlot() {
+        let hits = [
+            hit("https://www.xinhuanet.com/a/123456", title: "2026 双十一手机销量 数据"),
+            hit("https://alpha.com/b", title: "2026 双十一手机销量 分析"),
+            hit("https://beta.com/c", title: "2026 双十一手机销量 报告"),
+            hit("https://gamma.com/d", title: "2026 双十一手机销量 观察"),
+        ]
+
+        XCTAssertTrue(
+            ResearchPipeline.shouldStopFirstRound(
+                hits,
+                topic: "2026 双十一手机销量",
+                pageCount: 4
+            )
+        )
+    }
+
+    /// A full pool of tier-3 reprints is not a good report. The second wave may
+    /// still find a first- or second-tier publisher, so it runs.
+    func testFirstRoundKeepsSearchingWhenOnlyTierThreeSourcesFillThePool() {
+        let hits = ["alpha.com", "beta.com", "gamma.com", "delta.com"].map { host in
+            hit("https://\(host)/a", title: "2026 双十一手机销量 分析")
+        }
+
+        XCTAssertFalse(
+            ResearchPipeline.shouldStopFirstRound(
+                hits,
+                topic: "2026 双十一手机销量",
+                pageCount: 4
+            )
+        )
+    }
+
+    func testFirstRoundKeepsSearchingWhenThePoolIsShort() {
+        let hits = [
+            hit("https://www.xinhuanet.com/a/123456", title: "2026 双十一手机销量 数据"),
+            hit("https://alpha.com/b", title: "2026 双十一手机销量 分析"),
+        ]
+
+        XCTAssertFalse(
+            ResearchPipeline.shouldStopFirstRound(
+                hits,
+                topic: "2026 双十一手机销量",
+                pageCount: 4
+            )
+        )
+    }
+
+    /// Two hits from one host fill one slot, not two. Counting them as two would
+    /// stop the round before the page budget was actually full.
+    func testEligibleHitsCountOnePagePerHost() {
+        let hits = [
+            hit("https://alpha.com/1", title: "2026 双十一手机销量 分析"),
+            hit("https://alpha.com/2", title: "2026 双十一手机销量 报告"),
+            hit("https://beta.com/3", title: "2026 双十一手机销量 观察"),
+            hit("https://gamma.com/4", title: "2026 双十一手机销量 数据"),
+        ]
+
+        XCTAssertEqual(
+            ResearchPipeline.eligibleHits(hits, topic: "2026 双十一手机销量").count,
+            3
+        )
+    }
+
+    func testEligibleHitsDropSectionIndexes() {
+        let hits = [
+            hit("https://alpha.com/news", title: "2026 双十一手机销量 频道"),
+            hit("https://beta.com/2026/11/story-123456", title: "2026 双十一手机销量 报告"),
+        ]
+
+        XCTAssertEqual(
+            ResearchPipeline.eligibleHits(hits, topic: "2026 双十一手机销量").count,
+            1
+        )
+    }
+
+    // MARK: - Reported queries
+
+    /// The method section lists what was searched, not what was planned. Without
+    /// this the demand gate would save three requests and still tell the reader
+    /// all six were sent.
+    func testReportedQueriesListOnlyWhatWasDispatched() {
+        let planned = (1...5).map { PlannedQuery(text: "q\($0)") }
+
+        XCTAssertEqual(
+            ResearchPipeline.reportedQueries(
+                planned: planned,
+                dispatchedEventCount: 3,
+                gapQueries: ["gap1", "gap2"],
+                isIncremental: false
+            ),
+            ["q1", "q2", "q3", "gap1", "gap2"]
+        )
+    }
+
+    func testIncrementalReportKeepsThePriorQueryList() {
+        let planned = (1...2).map { PlannedQuery(text: "p\($0)") }
+
+        XCTAssertEqual(
+            ResearchPipeline.reportedQueries(
+                planned: planned,
+                dispatchedEventCount: 0,
+                gapQueries: [],
+                isIncremental: true
+            ),
+            ["p1", "p2"]
+        )
+    }
+
+    func testReportedQueriesClampToThePlan() {
+        let planned = (1...2).map { PlannedQuery(text: "q\($0)") }
+
+        XCTAssertEqual(
+            ResearchPipeline.reportedQueries(
+                planned: planned,
+                dispatchedEventCount: 9,
+                gapQueries: [],
+                isIncremental: false
+            ),
+            ["q1", "q2"]
+        )
+    }
+
     private func hit(
         _ url: String,
         title: String,

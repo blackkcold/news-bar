@@ -57,7 +57,11 @@ enum ResearchPrompts {
     /// three", which produced 0.75 quotes per page in practice), labels an
     /// unknown angle explicitly as null, and synthesis is told how to write when
     /// the quotes do not answer the headline.
-    static let version = 4
+    ///
+    /// 5: planning asks for one English query when the topic's first-hand
+    /// source publishes in English, so the guided `site:` query has a subject
+    /// that publisher can actually match.
+    static let version = 5
 
     struct SeedContext: Sendable, Equatable {
         var title: String
@@ -136,7 +140,12 @@ enum ResearchPrompts {
         trendContext: String,
         depth: ResearchDepth,
         recency: SearchRecency,
-        language: AppLanguage
+        language: AppLanguage,
+        /// A guided `site:` query needs a subject in the publisher's language.
+        /// For an English publisher with a Chinese topic, the planner is asked
+        /// for one English phrasing; if it still does not produce one, the
+        /// guide's slot is skipped rather than spent on a guaranteed miss.
+        needsEnglishQuery: Bool = false
     ) -> String {
         let maxQueries = DepthProfile.profile(for: depth).queryCount
         let seedBlock = seedDescription(seed, language: language)
@@ -144,6 +153,14 @@ enum ResearchPrompts {
         let trendBlock = trend.isEmpty
             ? (language == .en ? "(no local trend history)" : "（无本地热搜历史）")
             : String(trend.prefix(1_200))
+        let englishHint: String
+        if needsEnglishQuery {
+            englishHint = language == .en
+                ? "One first-hand source for this topic publishes in English. Include one English query that names the event itself, immediately after the event query."
+                : "本话题的一手来源以英文发布。请额外给出一条英文检索词，点明事件本身，紧跟在事件本体之后。"
+        } else {
+            englishHint = ""
+        }
 
         if language == .en {
             return """
@@ -158,6 +175,7 @@ enum ResearchPrompts {
             Research depth: \(depth.rawValue). Default time window: \(recency.rawValue).
             Return at most \(maxQueries) queries and at most 5 claims.
             The first query is the event itself; label every query with the one angle it answers.
+            \(englishHint)
 
             JSON schema:
             {"claims":["short checkable statement"],"queries":[{"text":"search query","angle":"time|compare|structure|cause|next|null","recency":"24h|7d|30d|90d|1y|all"}]}
@@ -175,6 +193,7 @@ enum ResearchPrompts {
         研究深度：\(depth.rawValue)。默认时间窗：\(recency.rawValue)。
         最多返回 \(maxQueries) 条检索词与 5 条主张。
         第一条是事件本体；每条检索词都要标注它回答的是哪一个角度。
+        \(englishHint)
 
         JSON schema：
         {"claims":["可核查的简短主张"],"queries":[{"text":"检索词","angle":"time|compare|structure|cause|next|null","recency":"24h|7d|30d|90d|1y|all"}]}
@@ -528,6 +547,32 @@ struct DepthProfile: Sendable, Equatable {
     /// verified fact behind it. A pass that covered every angle spends nothing.
     let gapQueryCount: Int
 
+    /// How many gap-round pages may be read.
+    ///
+    /// A query is only useful if its hits can be read and extracted, and one
+    /// extraction call covers two pages. Before this field existed the query
+    /// budget came from the profile while the page budget came from whatever AI
+    /// calls happened to be left, so a deep run could dispatch four follow-up
+    /// searches and extract only two pages. Worse, the arithmetic never funded
+    /// the round in the first place: measured on 31 deep records, not one had a
+    /// gap round, because planning plus four extraction batches plus synthesis
+    /// consumed the whole eight-call ceiling.
+    let gapPageCount: Int
+
+    /// The AI calls a profile needs for its own plan.
+    ///
+    /// Planning 1 + first-round extraction ceil(pageCount/2) + synthesis reserve
+    /// 2 + gap extraction ceil(gapPageCount/2). Keeping this in one place is what
+    /// stops the profile from promising a gap round it cannot pay for: the old
+    /// deep profile said four follow-up queries and eight AI calls, which is
+    /// seven calls before the first follow-up is read.
+    static func requiredAICalls(pageCount: Int, gapPageCount: Int) -> Int {
+        1
+            + (pageCount + 1) / 2
+            + ResearchPipeline.reservedAICallsForSynthesis
+            + (gapPageCount + 1) / 2
+    }
+
     /// `isAutomatic` narrows the standard profile for unattended runs.
     ///
     /// The automatic path is where the request volume actually is: measured
@@ -546,10 +591,11 @@ struct DepthProfile: Sendable, Equatable {
             return DepthProfile(
                 queryCount: 2,
                 pageCount: 4,
-                aiCallLimit: 6,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 4, gapPageCount: 2),
                 defaultRecencyDays: 90,
                 extractionBatchCount: 2,
-                gapQueryCount: 1
+                gapQueryCount: 1,
+                gapPageCount: 2
             )
         }
         switch depth {
@@ -557,28 +603,31 @@ struct DepthProfile: Sendable, Equatable {
             return DepthProfile(
                 queryCount: 2,
                 pageCount: 2,
-                aiCallLimit: 4,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 2, gapPageCount: 0),
                 defaultRecencyDays: 7,
                 extractionBatchCount: 1,
-                gapQueryCount: 0
+                gapQueryCount: 0,
+                gapPageCount: 0
             )
         case .standard:
             return DepthProfile(
                 queryCount: 4,
                 pageCount: 4,
-                aiCallLimit: 6,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 4, gapPageCount: 2),
                 defaultRecencyDays: 90,
                 extractionBatchCount: 2,
-                gapQueryCount: 2
+                gapQueryCount: 2,
+                gapPageCount: 2
             )
         case .deep:
             return DepthProfile(
                 queryCount: 6,
                 pageCount: 8,
-                aiCallLimit: 8,
+                aiCallLimit: DepthProfile.requiredAICalls(pageCount: 8, gapPageCount: 4),
                 defaultRecencyDays: 365,
                 extractionBatchCount: 4,
-                gapQueryCount: 4
+                gapQueryCount: 4,
+                gapPageCount: 4
             )
         }
     }

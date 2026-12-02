@@ -221,8 +221,9 @@ struct ResearchPipeline: Sendable {
     /// How many gap pages may be read, given the call allowance.
     ///
     /// One extraction batch is two pages and one AI call, so the page budget is
-    /// the allowance times two. The profile's page count stays a hard ceiling:
-    /// the round never widens the reading window beyond a normal pass.
+    /// the allowance times two. The profile's `gapPageCount` stays the hard
+    /// ceiling: the round adds to the report, and it must not read more pages
+    /// than the profile budgeted for it.
     static func gapPageBudget(allowance: Int, pageLimit: Int) -> Int {
         max(0, min(pageLimit, allowance * 2))
     }
@@ -324,6 +325,11 @@ struct ResearchPipeline: Sendable {
         var anyFailed = false
         var completed = 0
         var budgetExhausted = false
+        /// Canonical URLs returned by a `site:`-restricted query that passed
+        /// every gate. This is the only record of what the guided query itself
+        /// produced: matching the target host alone cannot distinguish a guided
+        /// hit from an ordinary query's hit on the same publisher.
+        var targetedGatedURLs: Set<String> = []
     }
 
     /// Runs a plan through bounded-concurrency waves against one shared budget
@@ -337,6 +343,15 @@ struct ResearchPipeline: Sendable {
         configuration: ResearchPipelineConfiguration,
         recency: SearchRecency,
         language: AppLanguage,
+        /// The run's topic, used only to reject off-topic hits of a `site:`
+        /// query. A strong domain still publishes its own home page, section
+        /// pages and articles about other stories.
+        topic: String,
+        /// Evaluated between waves, never inside one. Returning true stops
+        /// dispatching the remaining queries; pages already found are kept.
+        /// The gap round does not pass this: its whole job is to chase the
+        /// questions the first round could not answer.
+        stopWhen: (([SearchHit]) -> Bool)? = nil,
         settle: () -> Bool,
         onWave: (_ completedInWave: Int) async -> Void,
         stopReason: () async -> StopKind?
@@ -345,6 +360,14 @@ struct ResearchPipeline: Sendable {
         var offset = 0
 
         while offset < plan.count {
+            // Between waves only. A wave in flight is three concurrent
+            // dispatches; cancelling it would waste the requests already sent
+            // and make the same plan come out differently under load. The
+            // second wave is where the marginal queries live, so this is the
+            // only place the check can save anything.
+            if offset > 0, let stopWhen, stopWhen(result.hits) {
+                break
+            }
             if let kind = await stopReason() { throw SearchRoundAbort.stopped(kind) }
             // A query needs at least one dispatch, so a wave wider than the
             // remaining budget would only manufacture budget-exhausted failures
@@ -408,7 +431,15 @@ struct ResearchPipeline: Sendable {
                     result.anySucceeded = true
                     result.failovers += batch.failovers
                     result.providers.formUnion(batch.providers)
-                    result.hits.append(contentsOf: batch.hits)
+                    let gated = Self.gatedHits(
+                        batch.hits,
+                        for: plan[outcome.offset],
+                        topic: topic
+                    )
+                    result.hits.append(contentsOf: gated)
+                    if plan[outcome.offset].siteDomain != nil {
+                        result.targetedGatedURLs.formUnion(gated.map(\.canonicalURL))
+                    }
                 } else if outcome.failed {
                     result.anyFailed = true
                 }
@@ -637,6 +668,12 @@ struct ResearchPipeline: Sendable {
             )
             plannedQueryCount = plannedQueries.count
         } else {
+            // Computed once: the planner needs to know that this topic's
+            // first-hand source publishes in English, and the same target
+            // reserves the guided slot below.
+            let sourceTarget = depth == .quick
+                ? nil
+                : ResearchSourceGuide.target(for: title)
             if let response = await callAI(
                 AIChatRequest(
                     messages: [
@@ -651,7 +688,8 @@ struct ResearchPipeline: Sendable {
                                 trendContext: configuration.trendContext,
                                 depth: depth,
                                 recency: recency,
-                                language: language
+                                language: language,
+                                needsEnglishQuery: sourceTarget?.language == .en
                             )
                         ),
                     ],
@@ -670,7 +708,11 @@ struct ResearchPipeline: Sendable {
                 title: title,
                 language: language,
                 recency: recency,
-                limit: profile.queryCount
+                limit: profile.queryCount,
+                // Quick is a two-page glance: a targeted hit would consume one
+                // of its two read slots, leaving no room to compare it with
+                // anything. The guide stays out of that depth entirely.
+                sourceTarget: sourceTarget
             )
             plannedQueryCount = plannedQueries.count
             plannedClaims = Array(plan.claims.prefix(5))
@@ -682,6 +724,14 @@ struct ResearchPipeline: Sendable {
         var anySearchSucceeded = false
         var anySearchFailed = false
         var ledgerWriteFailed = false
+        /// How many first-round queries were actually dispatched. The demand
+        /// gate can stop after a wave, and the method list must report what was
+        /// searched, not what was planned.
+        var eventQueriesCompleted = 0
+        /// Canonical URLs the guided query itself produced and every gate
+        /// accepted. A page on the same host found by an ordinary query is not a
+        /// guided hit.
+        var targetedGatedURLs: Set<String> = []
         /// A 403 is not retried for the rest of this research pass, but it is
         /// not remembered across passes either.
         var blockedProviders: Set<SearchProviderID> = []
@@ -722,6 +772,14 @@ struct ResearchPipeline: Sendable {
                     configuration: configuration,
                     recency: recency,
                     language: language,
+                    topic: title,
+                    stopWhen: { hits in
+                        Self.shouldStopFirstRound(
+                            hits,
+                            topic: title,
+                            pageCount: profile.pageCount
+                        )
+                    },
                     settle: settleSearchCalls,
                     onWave: { completed in
                         state.queriesCompleted += completed
@@ -731,6 +789,13 @@ struct ResearchPipeline: Sendable {
                 )
                 anySearchSucceeded = round.anySucceeded
                 anySearchFailed = round.anyFailed
+                eventQueriesCompleted = round.completed
+                targetedGatedURLs = round.targetedGatedURLs
+                // The reader-facing counter must agree with `method.queries`.
+                // A demand stop means fewer queries were sent, not that the run
+                // is incomplete; leaving the original ceiling would print
+                // "3 of 6" next to a finished report.
+                plannedQueryCount = eventQueriesCompleted
                 hits.append(contentsOf: round.hits)
                 state.failovers += round.failovers
                 state.usedProviders.formUnion(round.providers)
@@ -784,7 +849,15 @@ struct ResearchPipeline: Sendable {
         // page that cannot be read does not cost the pass a page.
         let selection: (selected: [SearchHit], displaced: SearchHit?) = incremental == nil
             ? Self.promotingSeed(
-                Self.selectPages(hits, topic: title, limit: profile.pageCount),
+                Self.selectPages(
+                    hits,
+                    topic: title,
+                    limit: profile.pageCount,
+                    preferredDomain: plannedQueries.compactMap(\.siteDomain).first,
+                    preferredAnchor: plannedQueries
+                        .first(where: { $0.siteDomain != nil })
+                        .flatMap { ResearchSourceGuide.subject(in: $0.text) }
+                ),
                 seedURL: seed.url,
                 seedTitle: seed.title,
                 seedSnippet: seed.summary,
@@ -962,9 +1035,18 @@ struct ResearchPipeline: Sendable {
         }
 
         state.pagesRead = orderedDocuments.filter(\.isFullText).count
+        let documentsBeforeCap = orderedDocuments.count
         orderedDocuments = Self.cappedDocuments(
             orderedDocuments,
             maxCharacters: DepthProfile.maxTotalCharacters
+        )
+        // A page dropped here was fetched and paid for but never reaches
+        // extraction. Two ceilings can drop it: the total-character cap, and
+        // the extraction batch ceiling (two pages per AI call). Count both;
+        // this diagnostic exists to make "paid for but never extracted" visible.
+        let capDropped = max(
+            0,
+            documentsBeforeCap - min(orderedDocuments.count, profile.extractionBatchCount * 2)
         )
         var documents: [String: ResearchDocument] = [:]
         for document in orderedDocuments {
@@ -1170,11 +1252,29 @@ struct ResearchPipeline: Sendable {
         )
         let gapPageLimit = Self.gapPageBudget(
             allowance: gapAllowance,
-            pageLimit: profile.pageCount
+            pageLimit: profile.gapPageCount
         )
         let coverage = ResearchAngleCoverage.evaluate(candidates, documents: documents)
+        // A guided search only pays for itself if a page it produced is actually
+        // read. Two narrower checks are needed than "the target host is in the
+        // selection": the page must come from the guided query (an ordinary
+        // query can return the same publisher), and it must have passed every
+        // `site:` gate. `targetedGatedURLs` records exactly that set.
+        let targetedSearchHit = Self.targetedHit(
+            selected: selection.selected,
+            gatedURLs: targetedGatedURLs
+        )
+        let targetedGatedPages = targetedGatedURLs.count
+        let targetedSelectedPages = selection.selected.filter {
+            targetedGatedURLs.contains($0.canonicalURL)
+        }.count
+        let gapQueryLimit = Self.gapQueryLimit(
+            profile: profile,
+            targetedSearchHit: targetedSearchHit,
+            pageLimit: gapPageLimit
+        )
         if incremental == nil,
-           profile.gapQueryCount > 0,
+           gapQueryLimit > 0,
            gapPageLimit > 0,
            // No angle signal means every angle looks empty, and a round would
            // spend its whole allowance chasing a guess. A report whose facts are
@@ -1190,7 +1290,7 @@ struct ResearchPipeline: Sendable {
                 language: language,
                 excluding: plannedQueries.map(\.text),
                 excludingAngles: Set(plannedQueries.compactMap(\.angle)),
-                limit: profile.gapQueryCount
+                limit: gapQueryLimit
             )
             if !gapPlan.isEmpty {
                 // Planned means planned: the gap round decides these queries
@@ -1208,6 +1308,7 @@ struct ResearchPipeline: Sendable {
                         configuration: configuration,
                         recency: recency,
                         language: language,
+                        topic: title,
                         settle: settleSearchCalls,
                         onWave: { completed in
                             state.queriesCompleted += completed
@@ -1576,7 +1677,12 @@ struct ResearchPipeline: Sendable {
                     .filter { state.usedProviders.contains($0) }
                     .map(\.rawValue),
             queries: incremental?.priorReport.method?.queries
-                ?? plannedQueries.map(\.text) + gapQueriesIssued,
+                ?? Self.reportedQueries(
+                    planned: plannedQueries,
+                    dispatchedEventCount: eventQueriesCompleted,
+                    gapQueries: gapQueriesIssued,
+                    isIncremental: incremental != nil
+                ),
             pagesRead: state.pagesRead,
             recency: incremental?.priorReport.method?.recency ?? recency.rawValue,
             generatedAt: now(),
@@ -1601,6 +1707,26 @@ struct ResearchPipeline: Sendable {
         guard BurstResearchParser.hasUsableContent(report) else {
             return await fail(L10n.string("research.error.empty", language: language))
         }
+
+        recordDiagnostics(
+            report: report,
+            candidates: candidates,
+            documents: documents,
+            eligibleCandidates: eligibleCandidates,
+            capDropped: capDropped,
+            gapAllowance: gapAllowance,
+            gapPages: gapPageLimit,
+            gapQueries: gapQueriesIssued.count,
+            targetedSearchHit: targetedSearchHit,
+            targetedGatedPages: targetedGatedPages,
+            targetedSelectedPages: targetedSelectedPages,
+            depth: depth,
+            origin: origin,
+            topic: title,
+            seedURL: configuration.record.seed.url,
+            queriesPlanned: plannedQueryCount,
+            state: state
+        )
 
         let reportEvidence = Dictionary(
             report.evidence.map { ($0.id, $0) },
@@ -1659,7 +1785,12 @@ struct ResearchPipeline: Sendable {
             pagesRead: state.pagesRead,
             searchCalls: state.searchCalls,
             aiCalls: state.aiCalls,
-            queries: plannedQueries.map(\.text) + gapQueriesIssued,
+            queries: Self.reportedQueries(
+                planned: plannedQueries,
+                dispatchedEventCount: eventQueriesCompleted,
+                gapQueries: gapQueriesIssued,
+                isIncremental: incremental != nil
+            ),
             isPartial: state.partial
                 || state.truncated
                 || searchStatus != .succeeded
@@ -1670,6 +1801,89 @@ struct ResearchPipeline: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Writes the one diagnostics line for this pass. Counts only; a failed
+    /// write is ignored. Called after validation so the contract reflects the
+    /// final candidates, including the gap round's.
+    private func recordDiagnostics(
+        report: BurstResearch,
+        candidates: [EvidenceCandidate],
+        documents: [String: ResearchDocument],
+        eligibleCandidates: [EvidenceCandidate],
+        capDropped: Int,
+        gapAllowance: Int,
+        gapPages: Int,
+        gapQueries: Int,
+        targetedSearchHit: Bool,
+        targetedGatedPages: Int,
+        targetedSelectedPages: Int,
+        depth: ResearchDepth,
+        origin: ResearchOrigin,
+        topic: String,
+        seedURL: String?,
+        queriesPlanned: Int,
+        state: ResearchRunState
+    ) {
+        let contract = ResearchDepthContract.evaluate(
+            candidates: candidates,
+            documents: documents,
+            seedURL: seedURL,
+            depth: depth,
+            topicKind: ResearchTopicKind.classify(topic)
+        )
+        let seedCanonical = seedURL.map { ContentIdentity.canonicalURL($0) } ?? ""
+        let evidenceByID = Dictionary(
+            report.evidence.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let nonSeedTimeline = report.timeline.filter { node in
+            node.evidenceIDs.contains { id in
+                guard let evidence = evidenceByID[id] else { return false }
+                // No seed page means every cited page is an extension; a seed
+                // page means only the other pages are.
+                return seedCanonical.isEmpty || evidence.canonicalURL != seedCanonical
+            }
+        }.count
+        var angleCounts: [String: Int] = [:]
+        for candidate in candidates {
+            guard let angle = candidate.angle else { continue }
+            angleCounts[angle.rawValue, default: 0] += 1
+        }
+
+        ResearchRunDiagnosticsLog.append(
+            ResearchRunDiagnostics(
+                at: now().timeIntervalSince1970,
+                depth: depth.rawValue,
+                origin: origin.rawValue,
+                searchCalls: state.searchCalls,
+                aiCalls: state.aiCalls,
+                pagesRead: state.pagesRead,
+                queriesPlanned: queriesPlanned,
+                queriesCompleted: state.queriesCompleted,
+                candidates: candidates.count,
+                foldedRows: max(0, eligibleCandidates.count - report.evidence.count),
+                capDropped: capDropped,
+                gapAllowance: gapAllowance,
+                gapQueries: gapQueries,
+                gapPages: gapPages,
+                targetedSearchHit: targetedSearchHit,
+                targetedGatedPages: targetedGatedPages,
+                targetedSelectedPages: targetedSelectedPages,
+                angleCounts: angleCounts,
+                timelineNodes: report.timeline.count,
+                nonSeedTimelineNodes: nonSeedTimeline,
+                contract: .init(
+                    verifiedQuotes: contract.verifiedQuotes,
+                    nonSeedQuotes: contract.nonSeedQuotes,
+                    factBearingQuotes: contract.factBearingQuotes,
+                    nonSeedDomains: contract.nonSeedDomains,
+                    coveredAngles: contract.coveredAngles,
+                    mandatoryAnglesCovered: contract.mandatoryAnglesCovered,
+                    unmet: contract.unmet
+                )
+            )
+        )
+    }
 
     static func resolveRecency(
         _ preference: ResearchDefaultRecency,
@@ -1703,7 +1917,8 @@ struct ResearchPipeline: Sendable {
         title: String,
         language: AppLanguage,
         recency: SearchRecency,
-        limit: Int
+        limit: Int,
+        sourceTarget: ResearchSourceGuide.Target? = nil
     ) -> [PlannedQuery] {
         let planned = plan.queries
             .map {
@@ -1714,10 +1929,105 @@ struct ResearchPipeline: Sendable {
                 )
             }
             .filter { !$0.text.isEmpty }
-        if !planned.isEmpty {
-            return Array(planned.prefix(limit))
+        let base = planned.isEmpty
+            ? templateQueries(title: title, language: language, recency: recency)
+            : planned
+        return planWithSourceTarget(base, title: title, limit: limit, target: sourceTarget)
+    }
+
+    /// Puts the guided `site:` query into the plan **without widening it**.
+    ///
+    /// The slot is reserved, not appended: with a full plan the last planned
+    /// query gives up its place, so the pass still dispatches exactly `limit`
+    /// searches. Appending was the v3.8.0 defect that printed "7 of 6" in the
+    /// progress row, and it would also raise the request count — the one thing
+    /// this change is not allowed to do.
+    ///
+    /// The event query stays first. It is the page the reader already has, and
+    /// it is the only query whose absence would make the report about something
+    /// they never asked for.
+    static func planWithSourceTarget(
+        _ queries: [PlannedQuery],
+        title: String,
+        limit: Int,
+        target: ResearchSourceGuide.Target?
+    ) -> [PlannedQuery] {
+        guard limit > 0 else { return [] }
+        guard let target else { return Array(queries.prefix(limit)) }
+        var result = Array(queries.prefix(limit - 1))
+        // An English publisher is asked in English when the plan already has an
+        // English phrasing. The plan is not asked to translate: inventing a
+        // translation would put words the reader never saw into the one query
+        // whose results are quoted back.
+        let englishSubject = target.language == .en
+            ? queries.map(\.text).first(where: { Self.isEnglishQuery($0) })
+            : nil
+        if target.language == .en, englishSubject == nil {
+            // A Chinese headline sent to an English publisher is a guaranteed
+            // miss: measured on this machine, the Chinese `site:` query for the
+            // Double-11 topic returned the site's annual shipment forecast and
+            // produced no first-hand row. If the plan has no English phrasing,
+            // keep the model's queries and save the slot.
+            return Array(queries.prefix(limit))
         }
-        return Array(templateQueries(title: title, language: language, recency: recency).prefix(limit))
+        let guided = PlannedQuery(
+            text: ResearchSourceGuide.queryText(
+                for: title,
+                target: target,
+                englishSubject: englishSubject
+            ),
+            recency: nil,
+            siteDomain: target.domain
+        )
+        if result.isEmpty {
+            result.append(guided)
+        } else {
+            // Front-load the guided query into the first wave. The demand gate
+            // can stop the second wave, and the reserved slot must not be the
+            // thing it stops. The event query stays first.
+            result.insert(guided, at: 1)
+        }
+        return result
+    }
+
+    /// Whether a planned query is phrased in English: no CJK characters and at
+    /// least a few Latin letters. Used only to pick a subject for an
+    /// English-language publisher; a plan with no English query keeps the
+    /// headline exactly as written.
+    static func isEnglishQuery(_ text: String) -> Bool {
+        var latin = 0
+        for scalar in text.unicodeScalars {
+            if isCJK(scalar) { return false }
+            if scalar.isASCII, scalar.properties.isAlphabetic { latin += 1 }
+        }
+        return latin >= 6
+    }
+
+    static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0x3040...0x30FF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// What the method section reports as searched: only the first-round
+    /// queries that were actually dispatched, plus the gap round's own list.
+    ///
+    /// The demand gate can stop after the first wave. Reporting the full plan in
+    /// that case would tell the reader six queries were searched when three
+    /// were — the same class of error as the old "7 of 6" progress row, just in
+    /// the other direction. An incremental pass issues no search at all, so it
+    /// keeps the prior report's list unchanged.
+    static func reportedQueries(
+        planned: [PlannedQuery],
+        dispatchedEventCount: Int,
+        gapQueries: [String],
+        isIncremental: Bool
+    ) -> [String] {
+        if isIncremental { return planned.map(\.text) }
+        return Array(planned.prefix(max(0, dispatchedEventCount))).map(\.text) + gapQueries
     }
 
     static func templateQueries(
@@ -1952,21 +2262,56 @@ struct ResearchPipeline: Sendable {
     static func selectPages(
         _ hits: [SearchHit],
         topic: String,
-        limit: Int
+        limit: Int,
+        /// Host whose pages come first. A guided `site:` hit is first-hand by
+        /// construction, but it arrives as tier 3 for publishers this catalog
+        /// does not list (ithome, maoyan), so a plain tier sort would rank it
+        /// out of every slot. Measured consequence before this parameter: the
+        /// guided page was 5th of 4 slots and never read.
+        preferredDomain: String? = nil,
+        /// The phrasing the guided query used, so an English hit is judged
+        /// against English words rather than the Chinese headline.
+        preferredAnchor: String? = nil
     ) -> [SearchHit] {
         let ranked = SearchResultRanking.deduplicated(hits)
         guard limit > 0 else { return [] }
 
+        var preferred: [SearchHit] = []
         var relevant: [SearchHit] = []
         var rest: [SearchHit] = []
         for hit in ranked {
-            if TopicFingerprint.isOnTopic(hit.title + " " + hit.snippet, topic: topic) {
+            if let preferredDomain,
+               Self.isTargetedHit(
+                   hit,
+                   domain: preferredDomain,
+                   topic: topic,
+                   anchorText: preferredAnchor ?? topic
+               ) {
+                // A guided hit already satisfies every gate; an ordinary query's
+                // hit on the same host does not, and must go through the normal
+                // ordering. Promoting by host alone let a section page from the
+                // target site take the first slot and count as a guided hit.
+                preferred.append(hit)
+            } else if TopicFingerprint.isOnTopic(hit.title + " " + hit.snippet, topic: topic) {
                 relevant.append(hit)
             } else {
                 rest.append(hit)
             }
         }
-        let ordered = relevant + rest
+        // Inside the same relevance bucket, a snippet that already carries a
+        // figure is more likely to become evidence than one that does not. This
+        // is an ordering rule, not a filter: the no-figure pages keep the slots
+        // the figures cannot fill.
+        var withFacts: [SearchHit] = []
+        var withoutFacts: [SearchHit] = []
+        for hit in relevant {
+            if Self.hasFactSignal(hit.title + " " + hit.snippet) {
+                withFacts.append(hit)
+            } else {
+                withoutFacts.append(hit)
+            }
+        }
+        let ordered = preferred + withFacts + withoutFacts + rest
 
         // One page per host, so six slots mean six independent sources instead
         // of four copies of one wire story. Measured before this rule: 9 of 31
@@ -1990,6 +2335,280 @@ struct ResearchPipeline: Sendable {
             diverse.append(contentsOf: overflow.prefix(limit - diverse.count))
         }
         return Array(diverse.prefix(limit))
+    }
+
+    /// Whether the guided query produced a page that was actually selected.
+    ///
+    /// Matching the target host is not enough: an ordinary query can return a
+    /// page on the same publisher, and that page never went through the
+    /// `site:`-specific gates. The flag must answer the question the budget
+    /// decision depends on: did the reserved slot produce a page this report
+    /// will read?
+    static func targetedHit(selected: [SearchHit], gatedURLs: Set<String>) -> Bool {
+        guard !gatedURLs.isEmpty else { return false }
+        return selected.contains { gatedURLs.contains($0.canonicalURL) }
+    }
+
+    /// How many gap queries this pass may issue.
+    ///
+    /// A hit from the guided `site:` query answers one angle with first-hand
+    /// material, so the follow-up that would have chased that angle is not
+    /// needed. A miss leaves the budget untouched: the pass already lost its
+    /// slot, and shrinking the gap round as well would turn one bad guess into
+    /// two.
+    ///
+    /// A two-query plan does not trade: it is the automatic standard profile
+    /// (event plus one angle), where the guided query already replaced the only
+    /// non-event query. Taking its follow-up too would leave the run with no
+    /// second question at all, so that profile keeps its gap round even on a
+    /// hit.
+    static func gapQueryLimit(
+        profile: DepthProfile,
+        targetedSearchHit: Bool,
+        /// Pages the round can actually read. A query whose hits have no page
+        /// slot is a search that cannot produce evidence, so the query budget is
+        /// capped by the page budget rather than computed beside it.
+        pageLimit: Int
+    ) -> Int {
+        let allowance: Int
+        if profile.queryCount >= 4 {
+            allowance = max(0, profile.gapQueryCount - (targetedSearchHit ? 1 : 0))
+        } else {
+            allowance = profile.gapQueryCount
+        }
+        return min(allowance, max(0, pageLimit))
+    }
+
+    /// Whether a `site:`-restricted hit is usable.
+    ///
+    /// Three gates, all required. The host gate covers a provider that ignores
+    /// the operator and answers with whatever it likes. The path gate covers the
+    /// section index: a `site:` result snippet is generated from the query, so a
+    /// section page's snippet repeats the topic words and passes the topic gate
+    /// — measured on `…/cn/insights`, which would otherwise be read as a source.
+    /// The topic gate covers the opposite failure, measured live: even when the
+    /// operator holds, a strong domain returns articles about other stories.
+    static func isTargetedHit(
+        _ hit: SearchHit,
+        domain: String,
+        topic: String,
+        /// The phrasing the query actually used. For an English publisher this
+        /// is the plan's English subject, not the Chinese headline; judging an
+        /// English page against Chinese bigrams rejects every hit.
+        anchorText: String? = nil
+    ) -> Bool {
+        guard matchesHost(hit.url, domain: domain) else { return false }
+        guard !isSectionPage(hit.url) else { return false }
+        guard ResearchSourceGuide.allowsContainerPath(domain) || isContentPath(hit.url) else {
+            return false
+        }
+        let subject = anchorText ?? topic
+        guard passesTopicAnchor(hit, subject: subject) else { return false }
+        return TopicFingerprint.isOnTopic(hit.title + " " + hit.snippet, topic: subject)
+    }
+
+    /// A targeted hit must be about the query's subject, not merely about the
+    /// publisher.
+    ///
+    /// Measured live: `site:counterpointresearch.com 2026 双十一手机销量`
+    /// returned the site's annual shipment forecast. It shares `手机` with the
+    /// headline and nothing else, yet it passed the topic gate at its minimum.
+    /// A distinctive bigram is required; when the subject consists only of
+    /// generic words, any shared bigram is enough.
+    static func passesTopicAnchor(_ hit: SearchHit, subject: String) -> Bool {
+        let text = normalizedForMatching(hit.title + " " + hit.snippet)
+        let bigrams = topicBigrams(subject)
+        guard !bigrams.isEmpty else { return true }
+        let anchors = bigrams.subtracting(genericTopicBigrams)
+        if anchors.isEmpty {
+            return bigrams.contains(where: { text.contains($0) })
+        }
+        return anchors.contains(where: { text.contains($0) })
+    }
+
+    /// Two-character CJK windows plus Latin words of four letters or more.
+    /// Digits are not tokens: a year is not an anchor. `双11` is folded to
+    /// `双十一` because both spellings name the same event and a headline may
+    /// use either.
+    static func topicBigrams(_ subject: String) -> Set<String> {
+        let folded = normalizedForMatching(subject)
+        var result: Set<String> = []
+        var run: [Character] = []
+        func flush() {
+            if run.count >= 2 {
+                for index in 0..<(run.count - 1) {
+                    result.insert(String(run[index...index + 1]))
+                }
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+        for character in folded {
+            if let scalar = character.unicodeScalars.first, isCJK(scalar) {
+                run.append(character)
+            } else {
+                flush()
+            }
+        }
+        flush()
+        for word in folded.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            guard word.count >= 4, word.contains(where: \.isLetter) else { continue }
+            result.insert(String(word))
+        }
+        return result
+    }
+
+    static func normalizedForMatching(_ text: String) -> String {
+        text
+            .folding(
+                options: [.widthInsensitive, .caseInsensitive],
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            .lowercased()
+            .replacingOccurrences(of: "双 11", with: "双十一")
+            .replacingOccurrences(of: "双11", with: "双十一")
+    }
+
+    /// Bigrams that appear in almost any headline about the same industry.
+    /// Sharing one says nothing about the event, so it cannot satisfy the
+    /// anchor gate on its own.
+    static let genericTopicBigrams: Set<String> = [
+        "手机", "机销", "销量", "市场", "场份", "份额", "数据", "据分",
+        "中国", "国手", "公司", "年度", "同比", "增长", "下降", "发布",
+        "产品", "品牌", "行业", "报告", "最新", "今年", "去年", "季度",
+        "月份", "亿元", "万元", "美元", "影响", "原因", "预计", "成为",
+        "smartphone", "phone", "phones", "market", "markets", "sales",
+        "data", "china", "report", "growth", "decline", "company",
+        "industry", "launch", "product", "products",
+    ]
+
+    /// Hits of one query. The section/PDF gate runs for every query, because an
+    /// index page wastes a read slot no matter which query found it; the
+    /// `site:`-specific gates only apply to the guided query.
+    static func gatedHits(
+        _ hits: [SearchHit],
+        for query: PlannedQuery,
+        topic: String
+    ) -> [SearchHit] {
+        let usable = hits.filter { !isSectionPage($0.url) }
+        guard let domain = query.siteDomain else { return usable }
+        let anchor = ResearchSourceGuide.subject(in: query.text) ?? topic
+        return usable.filter {
+            isTargetedHit($0, domain: domain, topic: topic, anchorText: anchor)
+        }
+    }
+
+    /// Whether a URL addresses an index rather than an article.
+    ///
+    /// Deliberately conservative: the last path component must be a known
+    /// section word, or the URL must be a PDF. Measured against the 293 evidence
+    /// URLs on this machine, it rejects 2 (0.7%) — a newsroom index and a PDF —
+    /// so it cannot eat real articles. It is not the strict `isContentPath` used
+    /// for `site:` queries: that one is safe only because those seven
+    /// publishers' sections are known short words, and applying it everywhere
+    /// would reject BBC's `/simp` and Xinhua's `/c.html`, both of which are
+    /// articles.
+    static func isSectionPage(_ url: String) -> Bool {
+        guard let components = URLComponents(string: url) else { return false }
+        let path = components.path
+        if path.lowercased().hasSuffix(".pdf") { return true }
+        let last = path
+            .split(separator: "/")
+            .last
+            .map { $0.lowercased() } ?? ""
+        return sectionSegments.contains(last)
+    }
+
+    /// Last path components that name a list, not a story. Kept short on
+    /// purpose: `story` is absent because ABC News puts real articles at
+    /// `/story?id=…`, and `article` is absent because many sites use it as the
+    /// article slug.
+    static let sectionSegments: Set<String> = [
+        "insights", "channel", "channels", "tag", "tags", "topic", "topics",
+        "video", "videos", "live", "index", "latest", "archive", "archives",
+        "category", "categories", "search", "articles", "news", "tech",
+        "technology", "photos", "gallery",
+    ]
+
+    /// A page whose snippet already carries an ASCII figure is a page that can
+    /// become evidence. Used only to order candidates inside the same relevance
+    /// bucket, never to reject one: a strong story can still be told without a
+    /// number in its search snippet.
+    static func hasFactSignal(_ text: String) -> Bool {
+        text.unicodeScalars.contains {
+            $0.isASCII && CharacterSet.decimalDigits.contains($0)
+        }
+    }
+
+    /// Whether the event round can stop after a wave.
+    ///
+    /// Two conditions, both required. The pool must be able to fill every reading
+    /// slot (one page per host), and it must contain at least one first- or
+    /// second-tier publisher. Stopping on volume alone would freeze the report at
+    /// whatever the first wave happened to return, and a full pool of tier-3
+    /// reprints is not a good report.
+    ///
+    /// This only saves the second wave: the first wave is three concurrent
+    /// dispatches, and cancelling an in-flight request wastes the budget that was
+    /// already committed.
+    static func shouldStopFirstRound(
+        _ hits: [SearchHit],
+        topic: String,
+        pageCount: Int
+    ) -> Bool {
+        guard pageCount > 0 else { return true }
+        let eligible = eligibleHits(hits, topic: topic)
+        guard eligible.count >= pageCount else { return false }
+        return eligible.contains {
+            SourceTierCatalog.info(for: $0.url).tier.rawValue <= 2
+        }
+    }
+
+    /// Hits that could actually fill a reading slot: not a section index, on
+    /// topic, and one page per host. Mirrors `selectPages` closely enough to
+    /// answer "would another query change the page set?", without spending a
+    /// read to find out.
+    static func eligibleHits(_ hits: [SearchHit], topic: String) -> [SearchHit] {
+        var seenHosts = Set<String>()
+        var output: [SearchHit] = []
+        for hit in SearchResultRanking.deduplicated(hits) {
+            guard !isSectionPage(hit.url) else { continue }
+            guard TopicFingerprint.isOnTopic(hit.title + " " + hit.snippet, topic: topic) else {
+                continue
+            }
+            let host = host(of: hit.url)
+            guard seenHosts.insert(host).inserted else { continue }
+            output.append(hit)
+        }
+        return output
+    }
+
+    /// Whether a URL addresses one page rather than a section index.
+    ///
+    /// Deliberately cheap: the last path component is an id, a slug or a page
+    /// number. Container pages end in a short word (`insights`, `cn`); articles
+    /// end in something longer or carry a number. The one measured exception is
+    /// handled by `ResearchSourceGuide.allowsContainerPath`: a box-office
+    /// dashboard *is* the data, not an index of it.
+    static func isContentPath(_ url: String) -> Bool {
+        guard let components = URLComponents(string: url) else { return false }
+        let last = components.path.split(separator: "/").last.map(String.init) ?? ""
+        guard !last.isEmpty else { return false }
+        if last.count >= 12 { return true }
+        return last.unicodeScalars.contains {
+            $0.isASCII && CharacterSet.decimalDigits.contains($0)
+        }
+    }
+
+    /// Exact host or a subdomain of it. `stats.gov.cn` accepts
+    /// `www.stats.gov.cn`; it does not accept `notstats.gov.cn`. A trailing dot
+    /// is the same host — `SourceTierCatalog` already normalises it, so the gate
+    /// does too rather than rejecting a page the catalog grades.
+    static func matchesHost(_ url: String, domain: String) -> Bool {
+        guard let host = URL(string: url)?.host?.lowercased() else { return false }
+        let target = domain.lowercased()
+        let trimmedHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+        let trimmedTarget = target.hasSuffix(".") ? String(target.dropLast()) : target
+        return trimmedHost == trimmedTarget || trimmedHost.hasSuffix("." + trimmedTarget)
     }
 
     /// Host used only to group search hits by publisher. An unparsable URL
