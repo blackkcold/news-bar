@@ -13,8 +13,9 @@ import Foundation
 /// Design rules, each paid for by a measurement:
 ///
 /// - **Verified entries only.** Every domain below returned on-topic material
-///   for its keyword class when queried live on 2026-12-02. Entries that are
-///   plausible but unmeasured stay out of the table (see "Not in the table").
+///   for its keyword class when queried live on 2026-12-02. An entry that is
+///   plausible but has not been measured live stays out of the table (see
+///   "Not in the table").
 /// - **One target per topic, first keyword match wins.** One `site:` query is a
 ///   constant, not a budget knob: it can never widen spending.
 /// - **No match returns nil.** A topic the table does not recognise keeps its
@@ -139,8 +140,8 @@ enum ResearchSourceGuide {
     ///
     /// Substring matching on Latin keywords produced real misfires: `ppi`
     /// matched "shi**ppi**ng", `gdp` matched "**GDP**R". Chinese has no such
-    /// ambiguity at two characters, and the five rules rely on matching inside
-    /// longer headlines ("金正恩抵达北京"), so those stay substrings.
+    /// ambiguity at two characters, and the Chinese rules rely on matching
+    /// inside longer headlines ("金正恩抵达北京"), so those stay substrings.
     private static func containsKeyword(_ keyword: String, in text: String) -> Bool {
         guard keyword.unicodeScalars.allSatisfy({ $0.isASCII }) else {
             return text.contains(keyword)
@@ -179,13 +180,45 @@ enum ResearchSourceGuide {
     /// "苹果 App Store 抽成政策". A missed topic costs nothing; a wrong one
     /// costs a search slot and returns pages the gates then throw away.
     ///
-    /// Not in the table, with the reason each is excluded:
+    /// The eight official publishers added on 2026-12-02 were each fetched and
+    /// read that day. The date after each domain is the page's own publication
+    /// date, not the fetch date:
+    /// - `pbc.gov.cn` — 金融统计数据、金融市场运行（含 A 股指数与成交），2026-11-20.
+    /// - `nea.gov.cn` — 月度全社会用电量与装机，2026-11-23.
+    /// - `miit.gov.cn` — 装备工业一司月度汽车工业运行情况，2026-11-11.
+    /// - `cpcaauto.com` — 乘联分会月度全国乘用车市场分析（零售/批发/出口），2026-11-09.
+    /// - `mem.gov.cn` — 月度全国自然灾害情况，2026-11-16.
+    /// - `cma.gov.cn` — 重要天气与预警，2026-12-02.
+    /// - `nhsa.gov.cn` — 药品目录与集采，2026-11-14.
+    /// - `spb.gov.cn` — 月度邮政行业运行情况，2026-11-20.
+    ///
+    /// Yield, measured on this machine: of the 83 stored report topics that
+    /// carry claims, the seven original rules match 15 (18%); the eight above
+    /// raise that to 16 (19%). The limiting factor is the archive, not the
+    /// table: archived topics are event headlines ("某公司发布新品"), not
+    /// statistical headlines ("10 月全社会用电量"), so most carry no monthly
+    /// bulletin to target. Entity-targeted official sites are a separate
+    /// direction and are not part of this change.
+    ///
+    /// Not in the table, with the measured reason each is excluded:
+    /// - `caac.gov.cn` (civil aviation): the monthly pages are PDF-only. Its
+    ///   annual and quarterly news pages are readable HTML, so the domain is
+    ///   excluded from a monthly keyword rule rather than from the table
+    ///   outright.
+    /// - `csrc.gov.cn` (securities regulation): its statistics are `.docx`
+    ///   attachments, which `PageReader` cannot read.
+    /// - `sse.com.cn` / `szse.cn` (exchange statistics): the tables are
+    ///   JavaScript-rendered, so a plain fetch returns the shell without the
+    ///   figures.
+    /// - `caam.org.cn` (automobile manufacturers): the monthly analysis body is
+    ///   a PNG and https fails, so there is no readable text to extract.
+    /// - `nmpa.gov.cn` (drug regulation): returns HTTP 412 to a plain fetcher,
+    ///   so the page never reaches `PageReader`.
+    /// - `ceic.ac.cn` and `data.earthquake.cn`: return empty shells to a plain
+    ///   fetcher; the data is filled in later by script.
     /// - `cninfo.com.cn` (company filings): the announcements are PDFs and
     ///   `PageReader` has no PDF branch, so the search succeeds and the page
     ///   cannot be read. A reliable source that cannot be read is not a source.
-    /// - `cpcaauto.com` (passenger-car sales): plausible and first-hand, but not
-    ///   yet measured against the live provider. Add only after a real query
-    ///   shows on-topic returns, not because the domain is famous.
     /// - `reuters.com` / `bloomberg.com` / `ft.com`: mainstream wire, i.e. the
     ///   second tier this pass already reaches. Targeting them would spend a
     ///   slot to move no tier.
@@ -213,6 +246,52 @@ enum ResearchSourceGuide {
                 "贸易战",
             ],
             target: Target(domain: "mofcom.gov.cn", purpose: "发布会与商务数据")
+        ),
+        Rule(
+            keywords: [
+                "央行新规", "中国人民银行", "货币政策", "社会融资", "社融",
+                "广义货币", "狭义货币", "lpr", "mlf", "公开市场操作", "金融统计数据",
+            ],
+            target: Target(domain: "pbc.gov.cn", purpose: "金融统计数据与金融市场运行")
+        ),
+        Rule(
+            keywords: [
+                "用电量", "全社会用电", "发电装机", "装机容量", "电力统计",
+                "电力市场交易",
+            ],
+            target: Target(domain: "nea.gov.cn", purpose: "月度全社会用电量与装机")
+        ),
+        Rule(
+            keywords: [
+                "汽车产销", "汽车工业", "汽车出口",
+                "新能源车产量", "新能源车销量", "新能源汽车产量", "新能源汽车销量",
+            ],
+            target: Target(domain: "miit.gov.cn", purpose: "月度汽车工业运行情况")
+        ),
+        Rule(
+            keywords: ["乘用车零售", "乘用车批发", "乘联会", "乘联分会", "新能源乘用车"],
+            target: Target(domain: "cpcaauto.com", purpose: "月度乘用车零售批发与出口")
+        ),
+        Rule(
+            keywords: ["自然灾害", "灾情", "受灾", "应急管理部", "救灾"],
+            target: Target(domain: "mem.gov.cn", purpose: "月度全国自然灾害情况")
+        ),
+        Rule(
+            keywords: [
+                "中央气象台", "台风", "暴雨", "强对流", "寒潮预警", "气象预警",
+                "高温预警", "暴雪预警",
+            ],
+            target: Target(domain: "cma.gov.cn", purpose: "重要天气与气象预警")
+        ),
+        Rule(
+            keywords: ["药品集采", "耗材集采", "国家集采", "中选结果", "医保目录", "药品目录", "谈判药品", "新增药品"],
+            target: Target(domain: "nhsa.gov.cn", purpose: "药品目录与集中采购结果")
+        ),
+        Rule(
+            keywords: [
+                "快递业务量", "邮政行业运行情况", "寄递业务量", "快递业务收入",
+            ],
+            target: Target(domain: "spb.gov.cn", purpose: "月度邮政行业运行情况")
         ),
         Rule(
             keywords: [

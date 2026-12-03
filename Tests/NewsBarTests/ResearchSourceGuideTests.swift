@@ -34,6 +34,115 @@ final class ResearchSourceGuideTests: XCTestCase {
         )
     }
 
+    /// The eight publishers added on 2026-12-02, one measured topic each. These
+    /// are the headlines the live fetches actually matched; a regression sends
+    /// the guided slot to the wrong publisher.
+    func testPBCTargetsMonetaryPolicy() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "央行新规取消贷款罚息利率上下限")?.domain,
+            "pbc.gov.cn"
+        )
+    }
+
+    func testNEATargetsElectricityStatistics() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "10月全社会用电量同比增长1.6%")?.domain,
+            "nea.gov.cn"
+        )
+    }
+
+    func testMIITTargetsAutoIndustryStatistics() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "10月汽车产销同比下降9.2%")?.domain,
+            "miit.gov.cn"
+        )
+    }
+
+    func testCPCATargetsPassengerCarRetail() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "10月乘用车零售同比下降27.1%")?.domain,
+            "cpcaauto.com"
+        )
+    }
+
+    func testMEMTargetsDisasterBulletins() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "应急管理部发布10月全国自然灾害情况")?.domain,
+            "mem.gov.cn"
+        )
+    }
+
+    func testCMATargetsWeatherWarnings() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "中央气象台发布寒潮蓝色预警")?.domain,
+            "cma.gov.cn"
+        )
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "中央气象台发布暴雪橙色预警")?.domain,
+            "cma.gov.cn"
+        )
+        // The same warning phrased without the outlet name must still route on
+        // the warning phrase itself; otherwise the test above only proves the
+        // first keyword matched.
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "气象台发布暴雪预警")?.domain,
+            "cma.gov.cn"
+        )
+    }
+
+    func testNHSATargetsDrugProcurement() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "第十二批国家药品集采开标")?.domain,
+            "nhsa.gov.cn"
+        )
+    }
+
+    func testSPBTargetsPostalVolume() {
+        XCTAssertEqual(
+            ResearchSourceGuide.target(for: "前10个月快递业务量同比增长3.8%")?.domain,
+            "spb.gov.cn"
+        )
+    }
+
+    /// The new classes are phrases, not bare common nouns. A logistics story
+    /// that never names the postal-volume series, and a drug story without the
+    /// catalogue, keep their planned queries. Each line below is a homograph
+    /// that a bare-noun keyword used to route to a government site: Blizzard the
+    /// game, a metaphorical cold wave, generic procurement, a foreign central
+    /// bank, a foreign carmaker's output, and an internal cyber drill.
+    func testNewClassesDoNotMatchAdjacentStories() {
+        XCTAssertNil(ResearchSourceGuide.target(for: "快递包装绿色化试点扩容"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "药品冷链运输标准发布"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "暴雪宣布国服回归"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "互联网行业裁员寒潮来袭"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "办公用品集采结果公布"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "日本央行宣布加息"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "丰田汽车产量下调"))
+        XCTAssertNil(ResearchSourceGuide.target(for: "某单位网络安全应急响应演练"))
+    }
+
+    /// The new rules sit between the commerce and device rules. The seven topics
+    /// the older tests route must keep their original targets; a change here
+    /// means a new keyword class collided with an existing one.
+    func testExistingTopicsKeepTheirOriginalTargets() {
+        let routes = [
+            ("2026 双十一 手机销量", "counterpointresearch.com"),
+            ("10 月社会消费品零售总额", "stats.gov.cn"),
+            ("金正恩抵达北京", "fmprc.gov.cn"),
+            ("国庆档票房创新高", "piaofang.maoyan.com"),
+            ("苹果发布会新品", "ithome.com"),
+            ("10月CPI同比上涨", "stats.gov.cn"),
+            ("10月 PPI 环比转正", "stats.gov.cn"),
+        ]
+        for (topic, domain) in routes {
+            XCTAssertEqual(
+                ResearchSourceGuide.target(for: topic)?.domain,
+                domain,
+                "topic moved to a new publisher: \(topic)"
+            )
+        }
+    }
+
     /// An unrecognised topic keeps its model-planned queries. Guessing a
     /// publisher spends one of the pass's slots on a domain that probably has
     /// nothing about the story.
@@ -512,6 +621,54 @@ final class ResearchSourceGuideTests: XCTestCase {
         }
     }
 
+    /// The guided path gate, measured on 2026-12-02. Nine real article shapes
+    /// must pass; three of them (NEA's `c.html` and the two PBOC `index.html`
+    /// pages) were rejected by the old short-word rule. Thirteen list shapes
+    /// must fail, including a dated directory with no article leaf, even though two
+    /// of them (`common_list.shtml`, `newslist.php`) are long enough for the old
+    /// length rule.
+    func testGuidedContentPathMatrix() {
+        let articles = [
+            "https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/2026112715472222516/index.html",
+            "https://www.pbc.gov.cn/jinrongshichangsi/147160/147173/2026112018581648603/index.html",
+            "https://www.nea.gov.cn/20261123/c7b24ed8e9f84139bfdb5dc4a37325e2/c.html",
+            "http://www.cpcaauto.com/newslist.php?types=csjd&id=4378",
+            "https://www.miit.gov.cn/gxsj/tjfx/zbgy/qc/art/2026/art_dcf1d4bac0964f13b6eb4a3aa062fc65.html",
+            "https://www.mem.gov.cn/xw/yjglbgzdt/202611/t20261116_739607.shtml",
+            "https://www.cma.gov.cn/2011xwzx/2011xqxxw/2011xzytq/202612/t20261202_8171214.html",
+            "https://www.nhsa.gov.cn/art/2026/11/14/art_14_23385.html",
+            "https://www.spb.gov.cn/gjyzj/c100015/c100016/202611/957933c4110d4bc9b9332ad1676635d4.shtml",
+        ]
+        for url in articles {
+            XCTAssertTrue(
+                ResearchPipeline.isContentPath(url),
+                "rejected a real article: \(url)"
+            )
+        }
+
+        let lists = [
+            "https://www.pbc.gov.cn/jinrongshichangsi/147160/147173/index.html",
+            "https://www.nea.gov.cn/xwzx/nytj.htm",
+            "http://www.cpcaauto.com/newslist.php?types=csjd",
+            "https://www.spb.gov.cn/gjyzj/c100276/common_list.shtml",
+            "https://www.miit.gov.cn/gxsj/tjfx/zbgy/qc/index.html",
+            "https://www.mem.gov.cn/gk/tjsj/",
+            "https://piaofang.maoyan.com/rankings/year",
+            "https://www.nea.gov.cn/20261123/",
+            "https://www.nea.gov.cn/20261123/index.html",
+            "https://www.nea.gov.cn/20261123/list.html",
+            "https://www.nea.gov.cn/20261123/news/",
+            "https://www.nea.gov.cn/20261123/news/?id=1",
+            "https://www.nea.gov.cn/12345678/news/",
+        ]
+        for url in lists {
+            XCTAssertFalse(
+                ResearchPipeline.isContentPath(url),
+                "accepted a section page: \(url)"
+            )
+        }
+    }
+
     func testPDFIsDroppedBeforeItCostsARead() {
         let pdf = "https://pdf.dfcfw.com/pdf/H2_AN202512021792600542_1.pdf"
         XCTAssertTrue(ResearchPipeline.isSectionPage(pdf))
@@ -567,6 +724,34 @@ final class ResearchSourceGuideTests: XCTestCase {
 
         XCTAssertEqual(planned.map(\.text), queries.map(\.text))
         XCTAssertNil(planned.last?.siteDomain)
+        XCTAssertNil(ResearchPipeline.issuedTargetDomain(in: planned, target: target))
+    }
+
+    /// The diagnostics field is derived from the final plan, not from the
+    /// guide's lookup. An English target whose plan carries an English phrasing
+    /// issues the guided query and names its domain; one that keeps the model's
+    /// Chinese-only plan issues nothing and leaves the field nil.
+    func testDiagnosticsTargetDomainRequiresAnIssuedGuidedQuery() throws {
+        let topic = "2026 双十一手机销量"
+        let target = try XCTUnwrap(ResearchSourceGuide.target(for: topic))
+        let englishPlan = [
+            PlannedQuery(text: "2026 双十一 手机 销量"),
+            PlannedQuery(text: "China smartphone sales Double 11 2026"),
+        ]
+
+        let issued = ResearchPipeline.resolvedQueries(
+            plan: ResearchPlan(claims: [], queries: englishPlan),
+            title: topic,
+            language: .zh,
+            recency: .all,
+            limit: 6,
+            sourceTarget: target
+        )
+        XCTAssertEqual(
+            ResearchPipeline.issuedTargetDomain(in: issued, target: target),
+            "counterpointresearch.com"
+        )
+        XCTAssertNil(ResearchPipeline.issuedTargetDomain(in: issued, target: nil))
     }
 
     func testPlanningPromptAsksForEnglishQueryOnlyWhenNeeded() {

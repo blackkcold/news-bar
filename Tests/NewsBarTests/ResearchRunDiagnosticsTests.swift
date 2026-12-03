@@ -2,7 +2,8 @@ import XCTest
 @testable import NewsBar
 
 /// The diagnostics line is the measurement backbone for every later budget
-/// decision, so its shape is pinned: counts only, no topic, no URL, no quote.
+/// decision, so its shape is pinned: counts plus the guide's target domain, and
+/// no topic, URL or quote.
 final class ResearchRunDiagnosticsTests: XCTestCase {
 
     func testLineCarriesCountsAndNoContent() throws {
@@ -10,6 +11,7 @@ final class ResearchRunDiagnosticsTests: XCTestCase {
 
         XCTAssertTrue(line.contains("\"searchCalls\":3"))
         XCTAssertTrue(line.contains("\"nonSeedQuotes\":4"))
+        XCTAssertTrue(line.contains("\"targetedTargetDomain\":\"stats.gov.cn\""))
         XCTAssertTrue(line.contains("\"unmet\":[\"coveredAngles\"]"))
         XCTAssertFalse(line.contains("http"))
         XCTAssertFalse(line.contains("双十一"))
@@ -55,6 +57,7 @@ final class ResearchRunDiagnosticsTests: XCTestCase {
             targetedSearchHit: true,
             targetedGatedPages: 2,
             targetedSelectedPages: 1,
+            targetedTargetDomain: "stats.gov.cn",
             angleCounts: ["time": 3, "structure": 2],
             timelineNodes: 5,
             nonSeedTimelineNodes: 4,

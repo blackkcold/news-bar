@@ -650,6 +650,10 @@ struct ResearchPipeline: Sendable {
 
         var plan = ResearchPlan(claims: [], queries: [])
         var plannedClaims: [String] = []
+        /// The guide's target for this topic. Declared outside the branch so the
+        /// diagnostics line can name the domain this pass spent its guided
+        /// query on; an incremental pass issues none and leaves it nil.
+        var sourceTarget: ResearchSourceGuide.Target?
         if let incremental {
             // Incremental runs reuse the prior claims/queries instead of
             // spending an AI call to re-plan the same subject.
@@ -671,7 +675,7 @@ struct ResearchPipeline: Sendable {
             // Computed once: the planner needs to know that this topic's
             // first-hand source publishes in English, and the same target
             // reserves the guided slot below.
-            let sourceTarget = depth == .quick
+            sourceTarget = depth == .quick
                 ? nil
                 : ResearchSourceGuide.target(for: title)
             if let response = await callAI(
@@ -1720,6 +1724,10 @@ struct ResearchPipeline: Sendable {
             targetedSearchHit: targetedSearchHit,
             targetedGatedPages: targetedGatedPages,
             targetedSelectedPages: targetedSelectedPages,
+            targetedTargetDomain: Self.issuedTargetDomain(
+                in: plannedQueries,
+                target: sourceTarget
+            ),
             depth: depth,
             origin: origin,
             topic: title,
@@ -1802,9 +1810,10 @@ struct ResearchPipeline: Sendable {
 
     // MARK: - Helpers
 
-    /// Writes the one diagnostics line for this pass. Counts only; a failed
-    /// write is ignored. Called after validation so the contract reflects the
-    /// final candidates, including the gap round's.
+    /// Writes the one diagnostics line for this pass. Counts plus the guide's
+    /// target domain — never the topic, a URL or a quote. A failed write is
+    /// ignored. Called after validation so the contract reflects the final
+    /// candidates, including the gap round's.
     private func recordDiagnostics(
         report: BurstResearch,
         candidates: [EvidenceCandidate],
@@ -1817,6 +1826,7 @@ struct ResearchPipeline: Sendable {
         targetedSearchHit: Bool,
         targetedGatedPages: Int,
         targetedSelectedPages: Int,
+        targetedTargetDomain: String?,
         depth: ResearchDepth,
         origin: ResearchOrigin,
         topic: String,
@@ -1869,6 +1879,7 @@ struct ResearchPipeline: Sendable {
                 targetedSearchHit: targetedSearchHit,
                 targetedGatedPages: targetedGatedPages,
                 targetedSelectedPages: targetedSelectedPages,
+                targetedTargetDomain: targetedTargetDomain,
                 angleCounts: angleCounts,
                 timelineNodes: report.timeline.count,
                 nonSeedTimelineNodes: nonSeedTimeline,
@@ -1988,6 +1999,21 @@ struct ResearchPipeline: Sendable {
             result.insert(guided, at: 1)
         }
         return result
+    }
+
+    /// The target domain this plan actually issued a guided `site:` query for,
+    /// or nil when it issued none. `sourceTarget` alone is not evidence: the
+    /// English path returns the model's plan unchanged when it has no English
+    /// phrasing, and a zero-limit plan carries no query at all. Naming a domain
+    /// there would say a guided query was spent when none was.
+    static func issuedTargetDomain(
+        in queries: [PlannedQuery],
+        target: ResearchSourceGuide.Target?
+    ) -> String? {
+        guard let target else { return nil }
+        return queries.contains { $0.siteDomain == target.domain }
+            ? target.domain
+            : nil
     }
 
     /// Whether a planned query is phrased in English: no CJK characters and at
@@ -2503,10 +2529,9 @@ struct ResearchPipeline: Sendable {
     /// section word, or the URL must be a PDF. Measured against the 293 evidence
     /// URLs on this machine, it rejects 2 (0.7%) — a newsroom index and a PDF —
     /// so it cannot eat real articles. It is not the strict `isContentPath` used
-    /// for `site:` queries: that one is safe only because those seven
-    /// publishers' sections are known short words, and applying it everywhere
-    /// would reject BBC's `/simp` and Xinhua's `/c.html`, both of which are
-    /// articles.
+    /// for `site:` queries: that one is safe only because the guided publishers'
+    /// sections are known short words, and applying it everywhere would reject
+    /// BBC's `/simp` and Xinhua's `/c.html`, both of which are articles.
     static func isSectionPage(_ url: String) -> Bool {
         guard let components = URLComponents(string: url) else { return false }
         let path = components.path
@@ -2589,14 +2614,116 @@ struct ResearchPipeline: Sendable {
     /// end in something longer or carry a number. The one measured exception is
     /// handled by `ResearchSourceGuide.allowsContainerPath`: a box-office
     /// dashboard *is* the data, not an index of it.
+    ///
+    /// Three acceptance signals sit in front of the leaf rules: a numeric page
+    /// id of eight or more digits (`/2026112715472222516/index.html`, PBOC), a
+    /// numeric `id` parameter (`newslist.php?types=csjd&id=4378`, CPCA), and an
+    /// eight-digit dated directory that has a leaf below it (NEA). A dated
+    /// directory must be exactly eight digits starting `19` or `20`; a
+    /// six-digit month path does not count.
+    ///
+    /// Of the three, only the numeric page id and the dated directory were
+    /// real articles the old rule rejected: NEA's `/20261123/…/c.html` and the
+    /// two PBOC `/…/index.html` pages. CPCA's `newslist.php?…&id=4378` was
+    /// already accepted at twelve characters; the `id` signal exists so the new
+    /// `list` rejection below cannot kill it. PBOC's real articles also end in
+    /// `index.html`, but the numeric page-id signal accepts them first, so the
+    /// `index` leaf rule cannot reject them.
+    ///
+    /// A dated directory on its own is a list, not an article: `/20261123/` is
+    /// the day's index and `/20261123/index.html` is the same page. A leaf must
+    /// follow the date, that leaf must be file-like, and the path must not end
+    /// in a slash — otherwise `/20261123/news/` (a section of that day) would
+    /// pass as an article. The leaf must also not be an index page or a stem
+    /// ending in `list` (`common_list.shtml`, `newslist.php`) — the two measured
+    /// list pages the length rule wrongly accepted.
+    ///
+    /// The numeric `id` signal is scoped to a `list` stem on purpose. It exists
+    /// to keep the `list` rejection from killing CPCA's measured article, not to
+    /// accept every short page that carries `?id=1`; a general pass there would
+    /// re-open `/20261123/news/?id=1`.
     static func isContentPath(_ url: String) -> Bool {
         guard let components = URLComponents(string: url) else { return false }
-        let last = components.path.split(separator: "/").last.map(String.init) ?? ""
-        guard !last.isEmpty else { return false }
-        if last.count >= 12 { return true }
-        return last.unicodeScalars.contains {
-            $0.isASCII && CharacterSet.decimalDigits.contains($0)
+        let segments = components.path.split(separator: "/").map(String.init)
+        guard let last = segments.last, !last.isEmpty else { return false }
+        let stem = lastStem(of: last).lowercased()
+
+        // A numeric page id is an article only when a file-like leaf follows
+        // it: PBOC puts the article under `/.../2026112715472222516/index.html`.
+        // A bare numeric directory such as `/12345678/news/` is a list.
+        if segments.dropLast().contains(where: isNumericPageID),
+           isFileLikeLeaf(last) {
+            return true
         }
+        if stem.hasSuffix("list"),
+           components.queryItems?.contains(where: isNumericIDQueryItem) == true {
+            return true
+        }
+        if stem.hasSuffix("list") { return false }
+        if let datedIndex = segments.lastIndex(where: isDatedSegment) {
+            // NEA's /20261123/.../c.html is an article; /20261123/,
+            // /20261123/index.html and /20261123/news/ are not.
+            guard !components.path.hasSuffix("/") else { return false }
+            return datedIndex < segments.count - 1
+                && stem != "index"
+                && isFileLikeLeaf(last)
+        }
+        if last.count >= 12 { return true }
+        return last.unicodeScalars.contains { $0.isASCII && CharacterSet.decimalDigits.contains($0) }
+    }
+
+    /// Whether the last path component looks like a file rather than a section
+    /// directory. Shared by the numeric-page-id and dated-directory signals: a
+    /// section name such as `news` is short, has no extension and carries no
+    /// digit, so it cannot stand in for the article itself.
+    private static func isFileLikeLeaf(_ last: String) -> Bool {
+        last.contains(".")
+            || last.count >= 12
+            || last.unicodeScalars.contains { $0.isASCII && CharacterSet.decimalDigits.contains($0) }
+    }
+
+    /// A dated directory: exactly eight digits beginning `19` or `20`, as in
+    /// NEA's `/20261123/`. A six-digit month directory (`/202611/`) does not
+    /// qualify on its own.
+    private static func isDatedSegment(_ segment: String) -> Bool {
+        guard segment.count == 8,
+              segment.hasPrefix("19") || segment.hasPrefix("20") else { return false }
+        return segment.unicodeScalars.allSatisfy(isASCIIDigit)
+    }
+
+    /// A numeric page id of eight or more digits. PBOC names the article
+    /// directory `2026112715472222516` and then ends the URL in `index.html`.
+    ///
+    /// A dated directory is also eight digits, so the date test must win here:
+    /// without it NEA's `/20261123/` would pass as a page id and the day's list
+    /// page would be accepted. PBOC's 19-digit ids are unaffected, and a
+    /// non-date numeric id of exactly eight digits still counts.
+    private static func isNumericPageID(_ segment: String) -> Bool {
+        segment.count >= 8
+            && !isDatedSegment(segment)
+            && segment.unicodeScalars.allSatisfy(isASCIIDigit)
+    }
+
+    /// A query parameter `id` whose value is all digits, as in CPCA's
+    /// `newslist.php?types=csjd&id=4378`. The name is matched case-insensitively;
+    /// an `id` with a non-numeric value is not an article marker.
+    private static func isNumericIDQueryItem(_ item: URLQueryItem) -> Bool {
+        guard item.name.lowercased() == "id",
+              let value = item.value,
+              !value.isEmpty else { return false }
+        return value.unicodeScalars.allSatisfy(isASCIIDigit)
+    }
+
+    private static func isASCIIDigit(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.isASCII && CharacterSet.decimalDigits.contains(scalar)
+    }
+
+    /// Filename before its first extension dot: `newslist.php` → `newslist`,
+    /// `common_list.shtml` → `common_list`.
+    private static func lastStem(of last: String) -> String {
+        last.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? last
     }
 
     /// Exact host or a subdomain of it. `stats.gov.cn` accepts

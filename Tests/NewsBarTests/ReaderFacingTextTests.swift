@@ -138,6 +138,20 @@ final class ReaderFacingTextTests: XCTestCase {
         XCTAssertTrue(zhEmpty.contains("不要描述研究过程"))
     }
 
+    /// A stored report's claim added "2025年" to a figure its cited quote gave as
+    /// a 2026 forecast. Both synthesis blocks must forbid that addition.
+    func testSynthesisClaimsStayInsideCitedQuotes() {
+        let zh = ResearchPrompts.synthesisSystemPrompt(language: .zh, hasEvidence: true)
+        XCTAssertTrue(zh.contains("不得补写"))
+        XCTAssertTrue(zh.contains("需要引文之外来源的细节写进 overview"))
+        XCTAssertTrue(zh.contains("话题本身已经确定的年份可以用"))
+
+        let en = ResearchPrompts.synthesisSystemPrompt(language: .en, hasEvidence: true)
+        XCTAssertTrue(en.contains("Never add a year"))
+        XCTAssertTrue(en.contains("belongs in the overview, not in claims"))
+        XCTAssertTrue(en.contains("a year fixed by the topic itself is allowed"))
+    }
+
     func testUserPromptSchemaDescribesReaderFacingOverview() {
         let seed = ResearchPrompts.SeedContext(
             title: "测试事件",
