@@ -75,6 +75,8 @@ reportsFullySupported=2
 
 ## 4. 各杠杆的天花板（除标注外为本轮实测/复算，可由 `research-audit.sh` 或测试复现）
 
+> 快照：2026-12-02 的 83 份带 claim 报告。本机记录会随新报告增长，重跑 `research-audit.sh` 的数字会变大；本文数字以该日快照为准。
+
 | 杠杆 | 效果 | 结论 |
 |---|---|---|
 | 全量补域名分级条目（未知域名） | 0 份翻转 | 上一轮会话统计（82 个未知域名里 64 个只出现一次），当前工具没有该模式；结论依据是未知域名本来就按三级计算，`isKnown` 在 UI 与判定里都没用到 |
@@ -174,7 +176,7 @@ what-if add one tier-1/2 supporter to every single-supporter claim:
   E1AA1A9D unverified -> confirmed repairedClaims=5 topic=中信证券：银行板块适度休整有助于带来更优配置窗口
 ```
 
-12 行；11 confirmed + 1 mixed；`repairedClaims` 合计 47。`BDA2EFEE` 的 `unverified -> mixed` 不是 bug：该报告已有 `nytimes.com` 的一/二级反驳引文，补上一个一/二级支持者后同时满足 `mixed` 分支的两侧条件。
+12 行；11 confirmed + 1 mixed；`repairedClaims` 合计 47。以上为 2026-12-02 的 83 份报告快照；本机记录会随新报告增长，重跑数字会大于此。`BDA2EFEE` 的 `unverified -> mixed` 不是 bug：该报告已有 `nytimes.com` 的一/二级反驳引文，补上一个一/二级支持者后同时满足 `mixed` 分支的两侧条件。
 
 同日独立复核在这台机器上跑出过 3 个与本次改动无关的 flake（2 个性能阈值、1 个渲染字节不一致），单独重跑均通过；上表是本机最终一次全量运行，0 失败。最终独立复核本身也复跑出 2369 tests / 0 失败（当时新增测试尚未加入）。
 

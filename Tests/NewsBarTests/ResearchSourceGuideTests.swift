@@ -623,8 +623,8 @@ final class ResearchSourceGuideTests: XCTestCase {
 
     /// The guided path gate, measured on 2026-12-02. Nine real article shapes
     /// must pass; three of them (NEA's `c.html` and the two PBOC `index.html`
-    /// pages) were rejected by the old short-word rule. Ten list shapes must
-    /// fail, including a dated directory with no article leaf, even though two
+    /// pages) were rejected by the old short-word rule. Thirteen list shapes
+    /// must fail, including a dated directory with no article leaf, even though two
     /// of them (`common_list.shtml`, `newslist.php`) are long enough for the old
     /// length rule.
     func testGuidedContentPathMatrix() {
