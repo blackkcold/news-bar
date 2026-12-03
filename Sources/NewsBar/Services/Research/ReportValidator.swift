@@ -799,12 +799,12 @@ enum ReportValidator {
     /// them but not all would leave two functions comparing sets in different
     /// key spaces: `tier12Independent` would silently drop to zero and demote
     /// every confirmed report to strength 1 without failing a single test.
-    private static func publisherKey(for item: EvidenceItem) -> String {
+    static func publisherKey(for item: EvidenceItem) -> String {
         guard !item.domain.isEmpty else { return item.canonicalURL }
         return PublisherCatalog.publisher(for: item.domain)
     }
 
-    private static func independentPublisherSet(_ evidence: [EvidenceItem]) -> Set<String> {
+    static func independentPublisherSet(_ evidence: [EvidenceItem]) -> Set<String> {
         var representatives: [String: String] = [:]
         var ungrouped: Set<String> = []
         for item in evidence {
@@ -862,26 +862,18 @@ enum ReportValidator {
             // that were found verbatim in the fetched page. A claim backed only
             // by tier-3/4 sources can no longer borrow another claim's tier-1
             // domain, and a hallucinated quote cannot support anything.
-            let claimEvidence = evidence.filter { ids.contains($0.id) && $0.quoteVerified }
-            let supportPublishers = independentPublishers(for: claimEvidence, stance: .supports)
-            let refutePublishers = independentPublishers(for: claimEvidence, stance: .refutes)
-            let tier12Support = tier12Publishers(claimEvidence, stance: .supports)
-            let tier12Refute = tier12Publishers(claimEvidence, stance: .refutes)
-
-            let status: EvidenceStance?
-            if ids.isEmpty || claimEvidence.isEmpty {
-                status = nil
-            } else if tier12Refute.count >= 2, tier12Support.isEmpty, supportPublishers.isEmpty {
-                status = .refutes
-            } else if tier12Support.count >= 1, tier12Refute.isEmpty, supportPublishers.count >= 2 {
-                status = .supports
-            } else if !supportPublishers.isEmpty, !refutePublishers.isEmpty {
-                status = .unclear
-            } else if supportPublishers.isEmpty, refutePublishers.isEmpty {
-                status = nil
-            } else {
-                status = .unclear
-            }
+            //
+            // The rule lives in `auditClaimStatus` so the read-only audit tool
+            // replays the exact same decision instead of a copy of it.
+            let status = auditClaimStatus(
+                evidence: evidence,
+                claim: ClaimCheck(
+                    claim: claim.claim,
+                    status: claim.status,
+                    evidenceIDs: ids,
+                    note: claim.note
+                )
+            )
 
             var note = claim.note
             if let aiStatus = claim.status, let status, aiStatus != status, note.isEmpty {
@@ -892,7 +884,41 @@ enum ReportValidator {
         }
     }
 
-    private static func independentPublishers(
+    /// The one status rule, shared by report building and the read-only audit.
+    ///
+    /// A claim's `evidenceIDs` are taken as given: `buildClaims` normalizes,
+    /// remaps and filters them before calling, and a stored report already holds
+    /// the result, so the audit can replay the validator's decision without
+    /// repeating that preparation. Only verified quotes cited by this claim
+    /// count, so a claim backed only by tier-3/4 sources cannot borrow another
+    /// claim's tier-1 domain, and a hallucinated quote cannot support anything.
+    static func auditClaimStatus(
+        evidence: [EvidenceItem],
+        claim: ClaimCheck
+    ) -> EvidenceStance? {
+        let ids = Set(claim.evidenceIDs)
+        let claimEvidence = evidence.filter { ids.contains($0.id) && $0.quoteVerified }
+        let supportPublishers = independentPublishers(for: claimEvidence, stance: .supports)
+        let refutePublishers = independentPublishers(for: claimEvidence, stance: .refutes)
+        let tier12Support = tier12Publishers(claimEvidence, stance: .supports)
+        let tier12Refute = tier12Publishers(claimEvidence, stance: .refutes)
+
+        if ids.isEmpty || claimEvidence.isEmpty {
+            return nil
+        } else if tier12Refute.count >= 2, tier12Support.isEmpty, supportPublishers.isEmpty {
+            return .refutes
+        } else if tier12Support.count >= 1, tier12Refute.isEmpty, supportPublishers.count >= 2 {
+            return .supports
+        } else if !supportPublishers.isEmpty, !refutePublishers.isEmpty {
+            return .unclear
+        } else if supportPublishers.isEmpty, refutePublishers.isEmpty {
+            return nil
+        } else {
+            return .unclear
+        }
+    }
+
+    static func independentPublishers(
         for evidence: [EvidenceItem],
         stance: EvidenceStance
     ) -> Set<String> {
@@ -908,7 +934,7 @@ enum ReportValidator {
         return output
     }
 
-    private static func tier12Publishers(
+    static func tier12Publishers(
         _ evidence: [EvidenceItem],
         stance: EvidenceStance
     ) -> Set<String> {
@@ -926,7 +952,7 @@ enum ReportValidator {
 
     // MARK: - Verification
 
-    private static func computeVerification(
+    static func computeVerification(
         evidence: [EvidenceItem],
         claims: [ClaimCheck],
         independentPublisherSet: Set<String>,

@@ -39,6 +39,13 @@ let package = Package(
             dependencies: ["NewsBar"],
             path: "Sources/NewsBarAgent"
         ),
+        // Read-only replay of stored research verification. Kept separate from
+        // the agent so auditing a change never brings up the app or its stores.
+        .executableTarget(
+            name: "NewsBarAudit",
+            dependencies: ["NewsBar"],
+            path: "Sources/NewsBarAudit"
+        ),
         .executableTarget(
             name: "WeiboLabelCLI",
             path: "Sources/WeiboLabelCLI"

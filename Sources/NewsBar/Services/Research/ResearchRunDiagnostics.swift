@@ -1,6 +1,7 @@
 import Foundation
 
-/// One run's countable outcome. Counts only: no topic, no URL, no quote.
+/// One run's countable outcome. Counts plus the guide's target domain: no
+/// topic, no URL, no quote.
 ///
 /// The point is to make the next optimisation measurable. Without this line the
 /// only numbers a run leaves are search/page/AI totals in the record; the two
@@ -46,6 +47,12 @@ struct ResearchRunDiagnostics: Codable, Sendable, Equatable {
     var targetedGatedPages: Int
     /// How many of those pages were selected for reading.
     var targetedSelectedPages: Int
+    /// The registrable domain whose guided `site:` query this pass actually
+    /// issued. Optional on purpose: a line written before this field existed
+    /// must still decode, and nil also honestly means "no guided query" — quick
+    /// depth, a topic the table does not recognise, or an English target that
+    /// kept the model's plan because it carried no English phrasing.
+    var targetedTargetDomain: String?
     var angleCounts: [String: Int]
     var timelineNodes: Int
     var nonSeedTimelineNodes: Int

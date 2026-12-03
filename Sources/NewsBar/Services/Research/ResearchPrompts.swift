@@ -61,7 +61,10 @@ enum ResearchPrompts {
     /// 5: planning asks for one English query when the topic's first-hand
     /// source publishes in English, so the guided `site:` query has a subject
     /// that publisher can actually match.
-    static let version = 5
+    ///
+    /// 6: claims may not add a year, period, figure or attribution the cited
+    /// quotes lack; a stored SK Hynix claim dated a 2026 forecast to 2025.
+    static let version = 6
 
     struct SeedContext: Sendable, Equatable {
         var title: String
@@ -324,6 +327,7 @@ enum ResearchPrompts {
                 Prose rules: summary, overview, timeline title and detail, conflicts, missing, and limitations must read as plain reporting for a general audience. Outside the evidenceIDs fields, no prose may contain E-numbers.
                 Never use internal workflow vocabulary: seed article, seed context, evidence card, source dossier, evidence ID, extraction, pipeline, candidate, the client, prompt, JSON, schema. Never describe how you work, where the material came from, or what the system does.
                 Timeline titles: when the quotes carry a figure (a number, a percentage, a rank), put that figure in the title in twelve characters or fewer and leave the rest to the detail; the popup shows titles before anything else. Every figure in a title must appear verbatim in a quote that node cites, never in the background material. When the quotes carry no figure, write subject plus action.
+                Claims: state only what the cited quotes state. Never add a year, a period, a number or an attribution that the quotes do not contain; a year fixed by the topic itself is allowed. A detail that needs an uncited source belongs in the overview, not in claims.
                 Commentary: return at most one item per quadrant (era = past|present, origin = domestic|foreign). Each item must name a speaker the cited page actually mentions, quote words that appear verbatim on that page, and give that page's URL. One item per cell; never fill a cell to make the grid complete. An empty array is the correct answer when the pages hold no attributed opinion.
                 Key points (brief): return 3–5 points for a reader scanning the first screen. Each is the answer to one specific question, never a restatement of the headline. Every point needs label (2–6 words, e.g. "The rule", "Starts", "In context"), text (one or two sentences that must contain a figure, a date, or a named party — otherwise omit the point), optional angle, and evidenceIDs (fill them when a quote supports the point; leave the array empty when the point is background).
                 Every figure and date in a point must appear in the quotes or background material you were given; never convert, round or complete one yourself. Write one point per fact, not the same point under two labels.
@@ -348,6 +352,7 @@ enum ResearchPrompts {
             正文要求：summary、overview、timeline 的 title 与 detail、conflicts、missing、limitations 都用平实的读者语言，像一篇可以公开发布的报道。除 timeline 与 claims 的 evidenceIDs 字段外，任何正文都不得出现 E 编号。
             禁止出现内部流程词汇：种子文章、种子信息、证据卡、来源档案、证据编号、核查流程、抽取、候选、prompt、JSON、字段；也不要用“模型”或“客户端”来解释内容从哪里来、系统会做什么。不要描述你如何工作。
             时间线标题：引文里带数字（数量、比例、排名）时，把那个数字写进标题，不超过 12 字，其余放进 detail——弹窗最先显示的就是标题。标题里的每个数字都必须逐字出现在该节点所引的引文里，绝不能来自背景资料。引文里没有数字时，写「主体 + 动作」。
+            主张（claims）：只写引用引文里有的内容。引文没有的年份、时间段、数字与归属，不得补写；话题本身已经确定的年份可以用。需要引文之外来源的细节写进 overview，不要写进 claims。
             评论：每个象限最多一条（era = past|present，origin = domestic|foreign）。每条必须写出处页面确实提到的署名、该页面逐字出现的原话，以及该页面的 URL。一格一条；永远不要为了凑满四格而补写。页面里没有具名观点时，返回空数组才是正确答案。
             要点（brief）：给读者 3–5 条要点，每条是一个具体问题的答案，而不是对标题的复述。每条包含：label（2–6 字，如「新规内容」「施行时间」「横向对比」）、text（一到两句，必须含一个具体数字、日期或具名主体，否则不要写这条）、angle（可选，五个角度之一）、evidenceIDs（有对应引文时填，确实只是背景时留空数组）。
             要点里的数字与日期必须出现在你所依据的引文或背景资料里，不得自己换算或补全。同一件事只写一条，不要换两个标签重复。
