@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "搜索更准也更可测：英文站改用英文主语定向检索，只接受真正过闸的一手页；栏目页与 PDF 在读之前就被挡掉；缺口轮预算与读页数配平；新增深度合同与每次运行的 counts-only 诊断。弹窗与工作台无 UI 变化。",
-  "summary_en": "Sharper, measurable research: English publishers are queried in English and only gated first-hand pages count; section pages and PDFs are rejected before a read; the gap round's query and page budgets now add up; a depth contract and a counts-only per-run diagnostic make extension measurable. No popup or workbench UI change.",
-  "validation": "2345 tests / 0 failures / 6 skipped; three real deep runs on the same topic, the final one proving a gated targeted hit (2 gated, 1 selected, tier-1 row is the Double-11 report)."
+  "summary": "阅读器复用已加载页：同篇文章再开直接切回原标签页，不再新建 WebView 或整页重载；新增 reader-tabs 无头自检覆盖 6 条接管边界。",
+  "summary_en": "Reader tab takeover: reopening a loaded article switches to its tab instead of building a second WebView or reloading; a new headless reader-tabs check pins the six takeover boundaries.",
+  "validation": "2380 tests / 0 failures / 6 skipped; headless agent tier 7 steps PASS (68 tests); reader-tabs 6/6."
 }

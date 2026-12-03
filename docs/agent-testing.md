@@ -18,7 +18,7 @@ bash scripts/agent-test.sh --tier all --json # 机器可读报告
 
 | 层 | 内容 | 是否开窗口 | 是否碰运行实例 |
 |---|---|---|---|
-| `headless` | `AgentHeadlessTests`、评论解析/缓存/控制器、Feed 过滤；`NewsBarAgent check / store-summary / doctor`；`newsbarctl recommend summary` 契约检查 | 否 | 否 |
+| `headless` | `AgentHeadlessTests`、评论解析/缓存/控制器、Feed 过滤；`NewsBarAgent check / store-summary / doctor / reader-tabs`；`newsbarctl recommend summary` 契约检查 | 否 | 否 |
 | `render` | `FollowingReaderRenderingTests`、`WeiboMonitorRenderingTests` 的离屏快照；`render-reader` 三张 | 仅离屏，不 makeKey | 否 |
 | `launch` | `--launch-probe`：进入 AppKit run loop，并断言主 actor 任务能执行 | 不显示窗口，`.prohibited` | 否 |
 | `all` | 完整 `swift test` + headless + render + launch | 仅离屏 | 否 |
@@ -36,6 +36,7 @@ v3.4.2 起 agent 命令由独立可执行文件 `NewsBarAgent` 提供；App 入�
 .build/debug/NewsBarAgent render-reader <fixture> [--out <png>] \
   [--width <pt>] [--height <pt>] [--theme modern|retroEditorial] [--language zh|en]
 .build/debug/NewsBarAgent doctor
+.build/debug/NewsBarAgent reader-tabs [--json]
 ```
 
 - `check`：6 条内置不变量（链接两侧空白、mention/topic 的 href、sinaurl 只解一层、http 降级、`data-href` 不误判、大写 `<A>`）。
@@ -43,6 +44,7 @@ v3.4.2 起 agent 命令由独立可执行文件 `NewsBarAgent` 提供；App 入�
 - `store-summary`：**先复制**真实 store 到临时目录再读；原目录不会被 `load()` 的归档或重建写入。
 - `render-reader`：离屏渲染 `FollowingReaderPane` 到 PNG；agent 进程显式激活 `TestIsolation`，使用 `.prohibited` 激活策略。
 - `doctor`：分别报告真实 store 根（`storeRoot`）与隔离后的有效根（`effectiveRoot`）、agent 根目录、是否隔离、正在运行的实例数；只读，不启动第二个 App。
+- `reader-tabs`：6 条接管规则的自检——同篇复用、utm/fbclid 归一化、后台 tab 激活、私密隔离、已跳转 tab 不接管、失败 tab 不接管；输出 JSON，退出码 `0` 全过 / `1` 有失败 / `2` 用法错误。不建窗口、不联网、不写 store。
 
 ## 推荐诊断与 `newsbarctl recommend summary`
 

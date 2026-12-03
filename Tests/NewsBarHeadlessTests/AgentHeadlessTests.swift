@@ -135,6 +135,46 @@ final class AgentHeadlessTests: XCTestCase {
         XCTAssertTrue(checks.allSatisfy { $0["passed"] as? Bool == true })
     }
 
+    // MARK: - reader-tabs
+
+    func testReaderTabsReportsTheTakeoverRule() async throws {
+        var out: [String] = []
+        var err: [String] = []
+        let status = try required(await AgentHeadless.run(
+            arguments: ["NewsBarAgent", "reader-tabs"],
+            stdout: { out.append($0) },
+            stderr: { err.append($0) }
+        ))
+        XCTAssertEqual(status, 0, err.joined(separator: "\n"))
+
+        let data = try XCTUnwrap(out.first?.data(using: .utf8))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(json["ok"] as? Bool, true)
+        let checks = try XCTUnwrap(json["checks"] as? [[String: Any]])
+        XCTAssertEqual(checks.count, 6)
+        XCTAssertTrue(checks.allSatisfy { $0["passed"] as? Bool == true })
+        let names = Set(checks.compactMap { $0["name"] as? String })
+        XCTAssertEqual(names, [
+            "same-article-reopen",
+            "tracking-parameters",
+            "background-tab-activated",
+            "private-isolation",
+            "navigated-away-not-reused",
+            "failed-tab-not-reused",
+        ])
+    }
+
+    func testReaderTabsRejectsUnknownOptions() async throws {
+        var err: [String] = []
+        let status = try required(await AgentHeadless.run(
+            arguments: ["NewsBarAgent", "reader-tabs", "--nope"],
+            stdout: { _ in },
+            stderr: { err.append($0) }
+        ))
+        XCTAssertEqual(status, 2)
+        XCTAssertFalse(err.isEmpty)
+    }
+
     // MARK: - store-summary
 
     func testStoreSummaryHandlesMissingRoot() async throws {
