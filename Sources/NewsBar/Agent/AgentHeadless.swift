@@ -22,6 +22,8 @@ enum AgentHeadless {
                               [--theme modern|retroEditorial] [--language zh|en]
                                 Render the reader off-screen to a PNG.
       doctor                    Print identity and isolation facts as JSON.
+      reader-tabs               Check reader tab takeover: reopening a loaded
+                                article reuses its tab instead of reloading.
       help                      Show this help.
 
     The headless mode opens no window, sends no request and writes no store.
@@ -49,6 +51,8 @@ enum AgentHeadless {
             return await AgentReaderRender.run(commandArguments, stdout: stdout, stderr: stderr)
         case "doctor":
             return doctor(stdout: stdout, stderr: stderr)
+        case "reader-tabs":
+            return await AgentReaderTabs.run(commandArguments, stdout: stdout, stderr: stderr)
         case "help", "--help", "-h":
             stdout(usage)
             return 0

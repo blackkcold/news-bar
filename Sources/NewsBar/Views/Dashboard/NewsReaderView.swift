@@ -101,6 +101,9 @@ final class NewsReaderModel: NSObject, WKNavigationDelegate, WKUIDelegate, WKScr
     private var lastTick = ProcessInfo.processInfo.systemUptime
     private var lastMessageAt: TimeInterval = 0
     private var stopped = false
+    /// A stopped session can never load again; a tab holding one must not be
+    /// handed to a later open.
+    var isStopped: Bool { stopped }
     private var sessionOptions = SessionOptions()
     private var didRecordHistory = false
     private var observingCookieStore: WKHTTPCookieStore?

@@ -30,10 +30,45 @@ final class WorkspaceTabStore {
             activate(existing.id)
             return
         }
+        // A fresh request for an article that is already open resolves to its
+        // tab. The tab keeps its original request, so the new request's
+        // surface, position and item are intentionally discarded; callers must
+        // not assume the activated tab's request id equals `request.id`.
+        if let existing = reusableTab(for: request) {
+            activate(existing.id)
+            return
+        }
         let tab = WorkspaceTab(id: UUID(), request: request)
         tabs.append(tab)
         models[tab.id] = NewsReaderModel(request: request)
         activate(tab.id)
+    }
+
+    /// An existing tab that already shows this article. Reusing it keeps the
+    /// loaded document — scroll position, reader mode, back/forward — instead
+    /// of paying for a second WebView and a full reload, which is worst on
+    /// image-heavy pages.
+    ///
+    /// A tab qualifies only when it was opened for the same canonical URL, in
+    /// the same privacy mode, with the same item presence, is still showing
+    /// that document, and its session is neither failed nor stopped. A main
+    /// frame navigation that has not committed yet is not visible here, so a
+    /// tab that is leaving the article can still be chosen.
+    private func reusableTab(for request: NewsReaderRequest) -> WorkspaceTab? {
+        let key = ContentIdentity.canonicalURL(request.url)
+        return tabs.first { tab in
+            guard tab.request.privateSession == request.privateSession,
+                  (tab.request.item == nil) == (request.item == nil),
+                  let model = models[tab.id],
+                  !model.isStopped,
+                  model.failure == nil else { return false }
+            // `webView.url` is the live destination; `currentURL` only catches
+            // up a main-actor hop later. Before the first commit there is no
+            // web view URL, and `currentURL` still holds the request URL.
+            let live = model.webView?.url?.absoluteString ?? model.currentURL
+            return ContentIdentity.canonicalURL(tab.request.url) == key
+                && ContentIdentity.canonicalURL(live) == key
+        }
     }
 
     func activate(_ id: UUID) {
