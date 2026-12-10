@@ -396,7 +396,13 @@ struct RSSImageCard: View {
     let sourceName: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppSettings.self) private var settings
+    @Environment(\.displayScale) private var displayScale
     @State private var imageLoadState: ImageLoadState = .idle
+    /// URL the bitmap in `imageLoadState` belongs to. `NewsItem.id` is built
+    /// from the article URL, so the same card keeps its state when a refresh
+    /// swaps `imageURL`; only a bitmap whose URL still matches may be shown.
+    @State private var displayedImageURL: String?
+    @State private var slotWidth: CGFloat = 0
     @State private var isHovering = false
 
     private var isRetro: Bool { settings.appTheme == .retroEditorial }
@@ -412,13 +418,29 @@ struct RSSImageCard: View {
         tint(for: item.source)
     }
 
+    /// Max decoded pixel dimension that fills the measured card slot. `nil`
+    /// until the adaptive grid has settled on a width, so the first request is
+    /// already the right size instead of decoding a guess and fetching again.
+    private var maxPixelSize: Int? {
+        guard slotWidth.isFinite, slotWidth > 1 else { return nil }
+        return ImageCache.pixelSize(forPoints: slotWidth, displayScale: displayScale)
+    }
+
+    /// Size-aware identity: a resize that changes the pixel bucket re-decodes
+    /// at the new size, while a per-frame width change inside the same bucket
+    /// leaves the running task alone.
+    private var imageRequestKey: String {
+        let pixels = maxPixelSize.map { "\($0)" } ?? "pending"
+        return "\(item.imageURL ?? "")|px-\(pixels)"
+    }
+
     var body: some View {
         Button {
             NewsNavigationRouter.shared.open(item, surface: "menuRSSImage")
         } label: {
             VStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {
-                    if case .loaded(let img) = imageLoadState {
+                    if case .loaded(let img) = imageLoadState, displayedImageURL == item.imageURL {
                         Image(nsImage: img)
                             .resizable()
                             .aspectRatio(16 / 9, contentMode: .fill)
@@ -457,6 +479,12 @@ struct RSSImageCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .newsCardSurface(cornerRadius: 16, rotation: 0.16, isHovering: isHovering)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                guard newWidth > 1, abs(newWidth - slotWidth) > 0.5 else { return }
+                slotWidth = newWidth
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.string("rss.waterfall.accessibilityDash", item.displayTitle, sourceName))
@@ -474,27 +502,48 @@ struct RSSImageCard: View {
                 }
             }
         }
-        .task(id: item.imageURL) {
-            guard let urlStr = item.imageURL,
-                  let url = URL(string: urlStr) else {
-                imageLoadState = .idle
-                return
-            }
+        .task(id: imageRequestKey) {
+            await loadImage()
+        }
+    }
 
+    private func loadImage() async {
+        guard let urlStr = item.imageURL,
+              let url = URL(string: urlStr) else {
+            imageLoadState = .idle
+            return
+        }
+        guard let pixelSize = maxPixelSize else { return }
+
+        // A width change that crosses a pixel bucket asks for a sharper decode.
+        // Keep the current bitmap on screen until it arrives so a live resize
+        // never flashes the placeholder. Only a bitmap decoded for this same
+        // URL may be kept; a swapped image URL starts from the placeholder so
+        // a stale thumbnail is never shown.
+        let keepsCurrentImage: Bool
+        if case .loaded = imageLoadState, displayedImageURL == urlStr {
+            keepsCurrentImage = true
+        } else {
+            keepsCurrentImage = false
             imageLoadState = .loading
-            let loaded = await ImageCache.shared.image(for: url)
+        }
+        let loaded = await ImageCache.shared.image(for: url, maxPixelSize: pixelSize)
+        guard !Task.isCancelled else { return }
 
-            if let loaded {
-                if reduceMotion {
-                    imageLoadState = .loaded(loaded)
-                } else {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        imageLoadState = .loaded(loaded)
-                    }
-                }
+        if let loaded {
+            displayedImageURL = urlStr
+            if reduceMotion {
+                imageLoadState = .loaded(loaded)
             } else {
-                imageLoadState = .failed
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    imageLoadState = .loaded(loaded)
+                }
             }
+        } else if keepsCurrentImage {
+            // The new bucket failed but the bitmap on screen was decoded for
+            // this URL, so keep it rather than reverting to the error state.
+        } else {
+            imageLoadState = .failed
         }
     }
 

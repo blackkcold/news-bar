@@ -74,7 +74,7 @@ struct DashboardWindow: View {
         VStack(spacing: 0) {
             DashboardNewsroomBar(
                 mode: browseMode,
-                followingUnread: weiboMonitor?.snapshot.unreadCount ?? 0,
+                followingUnread: weiboMonitor?.dashboard.unreadCount ?? 0,
                 badgeEnabled: settings.showsWeiboDashboardBadge,
                 tabs: tabs.tabs,
                 activeID: tabs.activeID,
@@ -252,7 +252,7 @@ struct DashboardWindow: View {
         let isActive = mode == browseMode
         BrowsePaneAccess(isActive: isActive) {
             if mode == .following, let weiboMonitor,
-               weiboMonitor.snapshot.isEnabled, !weiboMonitor.snapshot.users.isEmpty {
+               weiboMonitor.dashboard.isEnabled, weiboMonitor.dashboard.hasAccounts {
                 ZStack {
                     FollowingReaderWorkspace(
                         monitor: weiboMonitor,
@@ -391,7 +391,7 @@ struct DashboardWindow: View {
                     searchText: $followingSearch,
                     mode: $browseMode,
                     accountUID: $followingAccountUID,
-                    followingUnread: weiboMonitor?.snapshot.unreadCount ?? 0,
+                    followingUnread: followingUnreadCount,
                     badgeEnabled: settings.showsWeiboDashboardBadge,
                     showsModeControl: false,
                     availableWidth: contentWidth,
@@ -458,16 +458,20 @@ struct DashboardWindow: View {
     }
 
     private var followingSidebarEntries: [FollowingPostEntry] {
-        guard let monitor = weiboMonitor else { return [] }
-        return FollowingFeedModel.recentEntries(
-            snapshot: monitor.snapshot,
-            limit: 5,
-            includeCollapsed: !settings.weiboMonitorRelevanceEnabled
-        )
+        guard let summary = weiboMonitor?.dashboard else { return [] }
+        // The relevance setting only chooses between two pre-computed shapes,
+        // so toggling it never re-sorts the feed inside a body pass.
+        return settings.weiboMonitorRelevanceEnabled
+            ? summary.recentEntries
+            : summary.recentEntriesIncludingCollapsed
     }
 
     private var followingSidebarHasAccounts: Bool {
-        !(weiboMonitor?.snapshot.users.isEmpty ?? true)
+        weiboMonitor?.dashboard.hasAccounts ?? false
+    }
+
+    private var followingUnreadCount: Int {
+        weiboMonitor?.dashboard.unreadCount ?? 0
     }
 
     private var browseGroups: [DashboardBrowseGroup] {
@@ -519,7 +523,7 @@ struct DashboardWindow: View {
                         hotGroups: hotGroups,
                         searchQuery: normalizedSearchQuery,
                         followingEntries: followingSidebarEntries,
-                        followingUnread: weiboMonitor?.snapshot.unreadCount ?? 0,
+                        followingUnread: followingUnreadCount,
                         hasFollowingAccounts: followingSidebarHasAccounts,
                         onConfigureAI: onConfigureAI ?? onOpenSettings,
                         onOpenFollowingPost: { weiboMonitor?.openPost($0) },
@@ -591,7 +595,7 @@ struct DashboardWindow: View {
                     hotGroups: hotGroups,
                     searchQuery: normalizedSearchQuery,
                     followingEntries: followingSidebarEntries,
-                    followingUnread: weiboMonitor?.snapshot.unreadCount ?? 0,
+                    followingUnread: followingUnreadCount,
                     hasFollowingAccounts: followingSidebarHasAccounts,
                     onConfigureAI: onConfigureAI ?? onOpenSettings,
                     onOpenFollowingPost: { weiboMonitor?.openPost($0) },
@@ -606,7 +610,7 @@ struct DashboardWindow: View {
                     hotGroups: hotGroups,
                     searchQuery: normalizedSearchQuery,
                     followingEntries: followingSidebarEntries,
-                    followingUnread: weiboMonitor?.snapshot.unreadCount ?? 0,
+                    followingUnread: followingUnreadCount,
                     hasFollowingAccounts: followingSidebarHasAccounts,
                     onConfigureAI: onConfigureAI ?? onOpenSettings,
                     onOpenFollowingPost: { weiboMonitor?.openPost($0) },

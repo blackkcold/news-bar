@@ -411,6 +411,36 @@ enum NotificationService {
         )
         do {
             try await UNUserNotificationCenter.current().add(request)
+            // A clear may have landed while the request was in flight. The
+            // ledger tombstones research-owned submitting rows, so remove the
+            // just-accepted research payload instead of confirming it.
+            if !researchItems.isEmpty,
+               await NotificationDeliveryLedger.shared.shouldWithdraw(researchItems) {
+                let center = UNUserNotificationCenter.current()
+                center.removePendingNotificationRequests(withIdentifiers: [requestID])
+                // A scheduled request (daily) can be rebuilt safely: it has not
+                // fired yet and the same identifier replaces it, retaining
+                // ordinary news and event-only rows. An immediate hourly digest
+                // has no safe rebuild: re-adding it could duplicate a banner
+                // that may already have been shown, so it stays withdrawn.
+                if request.trigger != nil
+                    || requestID == NotificationIdentifier.dailyRequest,
+                   let digest = NotificationDigest.decode(request.content.userInfo["digest"] as? String) {
+                    let retained = await NotificationDeliveryLedger.shared
+                        .retainedResearchItems(digest.researchItems)
+                    let replacement = UNNotificationRequest(
+                        identifier: requestID,
+                        content: titleContent(
+                            items: digest.items,
+                            daily: requestID == NotificationIdentifier.dailyRequest,
+                            researchItems: retained
+                        ),
+                        trigger: request.trigger
+                    )
+                    try? await center.add(replacement)
+                }
+                return false
+            }
             await NotificationDeliveryLedger.shared.markAccepted(researchItems, requestID: requestID)
             return true
         } catch {
@@ -579,8 +609,17 @@ enum NotificationService {
 
     /// Removes only pending requests owned by the research-notification layer.
     /// An existing scheduled news digest is rebuilt with its news articles and
-    /// repeating trigger intact.
-    static func withdrawPendingResearchNotifications() async {
+    /// repeating trigger intact; ordinary/event de-duplication keys stay.
+    ///
+    /// Returns `false` when the durable withdrawal could not be completed, so
+    /// the caller can keep the clear intent pending and retry visibly.
+    @discardableResult
+    static func withdrawPendingResearchNotifications(clearingHistory: Bool = false) async -> Bool {
+        // App-side queue first: this also records the withdrawal boundary that
+        // rejects a report enqueued by a late callback after this point.
+        var complete = await NotificationDeliveryLedger.shared.withdrawResearchSummaryItems(
+            recordTombstones: clearingHistory
+        )
         let center = UNUserNotificationCenter.current()
         let pending = await pendingRequests(center)
         for request in pending {
@@ -597,11 +636,15 @@ enum NotificationService {
 
             guard let digest = NotificationDigest.decode(userInfo["digest"] as? String) else { continue }
             let withdrawn = digest.researchItems.filter {
-                $0.kind == .reportReady || ($0.kind == .correction && $0.recordID != nil)
+                NotificationDeliveryLedger.isResearchOwned($0)
             }
             guard !withdrawn.isEmpty else { continue }
             for item in withdrawn {
-                await NotificationDeliveryLedger.shared.markSuppressed(item)
+                if clearingHistory {
+                    await NotificationDeliveryLedger.shared.suppressClearedItem(item)
+                } else {
+                    await NotificationDeliveryLedger.shared.markSuppressed(item)
+                }
             }
             let retained = digest.researchItems.filter { item in
                 !withdrawn.contains(where: { $0.id == item.id })
@@ -613,6 +656,8 @@ enum NotificationService {
 
             let content: UNNotificationContent
             if digest.items.isEmpty && retained.isEmpty {
+                // Keep the repeating daily reminder and its schedule; only its
+                // research payload is withdrawn.
                 content = templateDailyContent()
             } else {
                 content = titleContent(
@@ -629,9 +674,11 @@ enum NotificationService {
             do {
                 try await center.add(replacement)
             } catch {
+                complete = false
                 NSLog("[NotificationService] Could not withdraw pending research details: %@", error.localizedDescription)
             }
         }
+        return complete
     }
 
     /// Sends only an alert that has already passed the news-event policy gate.

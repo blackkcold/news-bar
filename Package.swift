@@ -20,12 +20,19 @@ let package = Package(
             name: "NewsBarAgentProtocol",
             path: "Sources/NewsBarAgentProtocol"
         ),
+        // Pure query normalization and local text scoring. No storage, I/O or
+        // UI so both the reader and the workspace index can share one matcher
+        // without pulling in app models.
+        .target(
+            name: "NewsBarCore",
+            path: "Sources/NewsBarCore"
+        ),
         // The app code is a library so both the thin AppKit entry and the
         // headless agent executable can share it. Keeping the module name
         // `NewsBar` preserves @testable imports and the resource bundle name.
         .target(
             name: "NewsBar",
-            dependencies: ["CSQLite", "NewsBarAgentProtocol", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["CSQLite", "NewsBarAgentProtocol", "NewsBarCore", .product(name: "Sparkle", package: "Sparkle")],
             path: "Sources/NewsBar",
             resources: [.process("Resources")]
         ),
@@ -57,11 +64,18 @@ let package = Package(
         ),
         .testTarget(
             name: "NewsBarTests",
-            dependencies: ["NewsBar", "NewsBarAgentProtocol"],
+            dependencies: ["NewsBar", "NewsBarAgentProtocol", "NewsBarCore"],
             path: "Tests/NewsBarTests",
             // Tests read these from #filePath; excluding them from the bundle
             // keeps the build free of "unhandled resource" warnings.
             exclude: ["Fixtures"]
+        ),
+        // Pure Core checks for query normalization and scoring. No app target,
+        // resources or WebKit is linked.
+        .testTarget(
+            name: "NewsBarCoreTests",
+            dependencies: ["NewsBarCore"],
+            path: "Tests/NewsBarCoreTests"
         ),
         // Headless checks an agent can run without opening a window or
         // touching the running app's stores. Kept in its own target so
@@ -69,7 +83,7 @@ let package = Package(
         // suite by accident.
         .testTarget(
             name: "NewsBarHeadlessTests",
-            dependencies: ["NewsBar"],
+            dependencies: ["NewsBar", "NewsBarCore"],
             path: "Tests/NewsBarHeadlessTests",
             exclude: ["Fixtures"]
         ),

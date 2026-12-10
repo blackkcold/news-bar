@@ -4,12 +4,33 @@ import SwiftUI
 import UserNotifications
 import os
 
+/// What the dashboard actually renders for Weibo: the unread badge, whether a
+/// following surface exists, and the newest posts for the sidebar card.
+///
+/// The dashboard used to read `WeiboMonitorSnapshot` directly, so every poll
+/// that only refreshed `lastTickAt`/`nextCheckAt`/per-account bookkeeping
+/// re-rendered the whole window and re-sorted the following feed. This value
+/// type is recomputed per refreshed snapshot and published only when one of
+/// these fields really changed.
+struct WeiboDashboardSummary: Equatable, Sendable {
+    var unreadCount = 0
+    var hasAccounts = false
+    var isEnabled = false
+    /// Newest posts, newest first, collapsed posts omitted.
+    var recentEntries: [FollowingPostEntry] = []
+    /// Same list without the relevance filter, for the sidebar's wide card.
+    var recentEntriesIncludingCollapsed: [FollowingPostEntry] = []
+}
+
 /// The main-actor facade the SwiftUI layers use. The service stays an actor;
 /// this object mirrors its latest snapshot and serializes user actions.
 @MainActor
 @Observable
 final class WeiboMonitorViewModel {
     private static let logger = Logger(subsystem: "com.newsbar.app", category: "weibo-monitor")
+    /// The sidebar card shows at most this many posts; the projection never
+    /// keeps more than that.
+    private static let dashboardRecentLimit = 5
     private let settings: AppSettings
     private let service: WeiboMonitorService
     private let pathMonitor = NWPathMonitor()
@@ -22,6 +43,9 @@ final class WeiboMonitorViewModel {
     private var relevanceDeciderSignature: String?
 
     private(set) var snapshot: WeiboMonitorSnapshot = .empty
+    /// Dashboard-only projection of `snapshot`. Keeping it separate means tick
+    /// metadata cannot invalidate the dashboard.
+    private(set) var dashboard = WeiboDashboardSummary()
     private(set) var isWorking = false
     private(set) var isAdding = false
     private(set) var notificationStatus: UNAuthorizationStatus = .notDetermined
@@ -133,7 +157,47 @@ final class WeiboMonitorViewModel {
     }
 
     func refresh() async {
-        snapshot = await service.snapshot()
+        let latest = await service.snapshot()
+        let previous = snapshot
+        // Assigning an equal value would still invalidate every observer.
+        if previous != latest {
+            snapshot = latest
+        }
+        refreshDashboard(
+            from: latest,
+            feedChanged: previous.users != latest.users
+                || previous.postsByUID != latest.postsByUID
+        )
+    }
+
+    /// Projects the snapshot down to what the dashboard shows. The badge and
+    /// the account flags are cheap; the two card lists are rebuilt only when the
+    /// joined accounts or posts changed, so a tick that refreshed schedule
+    /// metadata neither re-sorts the feed nor republishes the summary.
+    private func refreshDashboard(from snapshot: WeiboMonitorSnapshot, feedChanged: Bool) {
+        var summary = dashboard
+        summary.unreadCount = snapshot.unreadCount
+        summary.isEnabled = snapshot.isEnabled
+        summary.hasAccounts = !snapshot.users.isEmpty
+        if feedChanged {
+            if summary.hasAccounts {
+                let contents = FollowingFeedModel.contents(
+                    snapshot: snapshot,
+                    query: FollowingFeedQuery(filter: .all, includeCollapsed: true)
+                )
+                let limit = Self.dashboardRecentLimit
+                summary.recentEntriesIncludingCollapsed = Array(contents.entries.prefix(limit))
+                summary.recentEntries = Array(
+                    contents.entries.filter { !$0.post.isCollapsedByRelevance }.prefix(limit)
+                )
+            } else {
+                summary.recentEntries = []
+                summary.recentEntriesIncludingCollapsed = []
+            }
+        }
+        if summary != dashboard {
+            dashboard = summary
+        }
     }
 
     func refreshNotificationStatus() async {

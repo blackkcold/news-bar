@@ -413,23 +413,52 @@ private struct RetroPaperGrain: View {
 
         ctx.setFillColor(RetroEditorialTokens.ink.opacity(0.075).cgColor ?? CGColor(gray: 0, alpha: 1))
         var seed: UInt64 = 0x1966_0421
-        let dotCount = max(220, Int((size.width * size.height) / 1_600))
+        // Dot placement and count derive from the integer raster size, the same
+        // value the cache is keyed on, so a regenerated entry is byte-identical
+        // to the evicted one rather than drifting with the fractional width of
+        // the moment.
+        let dotCount = max(220, Int((CGFloat(pixelWidth) * CGFloat(pixelHeight)) / 1_600))
         for _ in 0..<dotCount {
             seed = seed &* 6_364_136_223_846_793_005 &+ 1
-            let x = CGFloat(seed % 10_000) / 10_000 * size.width
+            let x = CGFloat(seed % 10_000) / 10_000 * CGFloat(pixelWidth)
             seed = seed &* 6_364_136_223_846_793_005 &+ 1
-            let y = CGFloat(seed % 10_000) / 10_000 * size.height
+            let y = CGFloat(seed % 10_000) / 10_000 * CGFloat(pixelHeight)
             seed = seed &* 6_364_136_223_846_793_005 &+ 1
             let diameter = CGFloat(1 + seed % 3) * 0.42
             ctx.fillEllipse(in: CGRect(x: x * scale, y: y * scale, width: diameter * scale, height: diameter * scale))
         }
 
         guard let image = ctx.makeImage() else { return nil }
-        Self.cache[key] = image
+        Self.store(image, for: key)
         return image
     }
 
+    /// A live resize asks for one rasterisation per intermediate size, so an
+    /// unbounded dictionary pinned a full-window bitmap for every width the
+    /// window ever had. The pattern depends only on the integer raster size
+    /// (fixed seed, no time or randomness), so an evicted size regenerates the
+    /// same grain the next time the window returns to it. Both bounds are
+    /// insertion-order limits, and the newest entry always survives.
+    private static func store(_ image: CGImage, for key: String) {
+        if Self.cache[key] == nil {
+            Self.order.append(key)
+        }
+        Self.cache[key] = image
+        Self.bytes[key] = image.bytesPerRow * image.height
+        var total = Self.bytes.values.reduce(0, +)
+        while Self.order.count > 1,
+              (Self.order.count > Self.countLimit || total > Self.byteLimit) {
+            let evicted = Self.order.removeFirst()
+            total -= Self.bytes.removeValue(forKey: evicted) ?? 0
+            Self.cache.removeValue(forKey: evicted)
+        }
+    }
+
+    private static let countLimit = 4
+    private static let byteLimit = 64 * 1024 * 1024
     private static var cache: [String: CGImage] = [:]
+    private static var order: [String] = []
+    private static var bytes: [String: Int] = [:]
 }
 
 private struct AppThemeSurfaceModifier: ViewModifier {

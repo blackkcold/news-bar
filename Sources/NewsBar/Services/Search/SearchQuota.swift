@@ -76,6 +76,46 @@ struct AutomaticSearchUsage: Sendable, Equatable {
     var dailyLimit: Int
 }
 
+/// What the persisted ledger looked like when this process loaded it.
+///
+/// `missing` is a normal first launch: there is nothing to trust yet, so the
+/// counters simply start at zero. `corrupt`, `ioUnavailable`, a newer version
+/// and a failed write are different: the guard cannot be verified, so
+/// automatic traffic fails closed instead of assuming a fresh allowance and
+/// spending real money.
+enum SearchQuotaLedgerState: Sendable, Equatable {
+    case missing
+    case available
+    case corrupt
+    case unsupportedVersion(Int)
+    case ioUnavailable
+    /// The counters could not be written back. An automatic dispatch that hit
+    /// the failed write is refused and rolled back (nothing was sent); every
+    /// later automatic dispatch stays closed until a write succeeds again.
+    /// Manual traffic remains available and keeps its counters in memory.
+    case persistenceFailed
+
+    var isTrusted: Bool {
+        switch self {
+        case .missing, .available: return true
+        case .corrupt, .unsupportedVersion, .ioUnavailable, .persistenceFailed: return false
+        }
+    }
+
+    /// An unreadable ledger still has a valid "allow manual" escape hatch in
+    /// the UI, but nothing may spend a provider allowance on its own.
+    var blocksAutomaticTraffic: Bool { !isTrusted }
+
+    /// A failed write may be retried; bytes this build could not read may not
+    /// be replaced.
+    var allowsRewrite: Bool {
+        switch self {
+        case .missing, .available, .persistenceFailed: return true
+        case .corrupt, .unsupportedVersion, .ioUnavailable: return false
+        }
+    }
+}
+
 /// Persisted per-provider request counters. This is a guardrail, not billing:
 /// it never stores queries, keys or responses, and a corrupt file resets the
 /// counters rather than bricking search.
@@ -238,6 +278,12 @@ actor SearchQuotaStore {
     private var automaticDayStart: Date?
     private var automaticSearchCount = 0
     private var loaded = false
+    private var ledgerState: SearchQuotaLedgerState = .missing
+    /// True once manual traffic has been counted while the file could not be
+    /// read. Re-reading the file would then replace those counts with older
+    /// on-disk numbers, so the session keeps them and asks for a relaunch
+    /// instead of silently undercounting.
+    private var countedWhileReadFailed = false
 
     init(
         fileURL: URL? = ResearchPaths.searchQuotaFile,
@@ -260,6 +306,14 @@ actor SearchQuotaStore {
     ) -> Bool {
         let date = now()
         loadIfNeeded()
+        retryLedgerIfPossible()
+        // An unreadable ledger cannot prove that an automatic pass still has
+        // allowance. Manual traffic stays available; only unattended spend is
+        // refused. The router turns this into its existing `.automaticDailyCap`
+        // failure reason.
+        if trafficClass.isAutomatic, ledgerState.blocksAutomaticTraffic {
+            return false
+        }
         rollAutomaticDay(to: date)
         if trafficClass.countsTowardAutomaticSearchCap,
            let automaticDailyLimit,
@@ -281,6 +335,8 @@ actor SearchQuotaStore {
             }
         }
         if let perMonth = limit.perMonth, window.monthCount >= perMonth { return false }
+        let previousWindow = windows[provider]
+        let previousAutomaticSearchCount = automaticSearchCount
         window.minuteCount += 1
         window.hourCount += 1
         window.dayCount += 1
@@ -289,7 +345,23 @@ actor SearchQuotaStore {
         window.monthCount += 1
         windows[provider] = window
         if trafficClass.countsTowardAutomaticSearchCap { automaticSearchCount += 1 }
-        persist()
+        if !persist(), trafficClass.isAutomatic {
+            // Nothing has been dispatched yet. A failed durable write means a
+            // relaunch could replay this allowance, so automatic traffic
+            // fails closed and the tentative count is rolled back instead of
+            // charging a request that never went out. The file is unchanged
+            // (the private writer only renames after a successful write).
+            if let previousWindow {
+                windows[provider] = previousWindow
+            } else {
+                windows.removeValue(forKey: provider)
+            }
+            automaticSearchCount = previousAutomaticSearchCount
+            return false
+        }
+        if ledgerState == .ioUnavailable {
+            countedWhileReadFailed = true
+        }
         return true
     }
 
@@ -303,8 +375,20 @@ actor SearchQuotaStore {
     func automaticSearchLimitReached(limit: Int, at date: Date? = nil) -> Bool {
         let current = date ?? now()
         loadIfNeeded()
+        retryLedgerIfPossible()
+        guard !ledgerState.blocksAutomaticTraffic else { return true }
         rollAutomaticDay(to: current)
         return automaticSearchCount >= limit
+    }
+
+    /// Settings/diagnostics view of the local ledger. `missing` and
+    /// `available` both permit automatic traffic; every other value means the
+    /// counters could not be verified. A transient read/write problem is
+    /// retried once so opening the pane can recover without a relaunch.
+    func ledgerAvailability() -> SearchQuotaLedgerState {
+        loadIfNeeded()
+        retryLedgerIfPossible()
+        return ledgerState
     }
 
     func snapshot(
@@ -345,10 +429,44 @@ actor SearchQuotaStore {
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
-        guard let fileURL,
-              let data = try? Data(contentsOf: fileURL),
-              let state = try? JSONDecoder().decode(FileState.self, from: data),
-              state.version == Self.currentVersion else {
+        guard let fileURL else {
+            ledgerState = .missing
+            return
+        }
+        // Read directly instead of treating `fileExists` as authority: a
+        // permission error must not look like a first launch and silently
+        // reopen automatic spending. Only a real "no such file" is missing.
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError
+            where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            ledgerState = .missing
+            return
+        } catch {
+            ledgerState = .ioUnavailable
+            return
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = object["version"] as? Int else {
+            ledgerState = .corrupt
+            return
+        }
+        guard version <= Self.currentVersion else {
+            // Newer build's file. Keep the bytes; this build must not rewrite
+            // a shape it does not understand.
+            ledgerState = .unsupportedVersion(version)
+            return
+        }
+        guard version == Self.currentVersion else {
+            // Older formats are our own pre-release counters. Resetting them
+            // is intentional (a stale file must not park a provider for a
+            // month); the next persist heals the file to the current version.
+            ledgerState = .available
+            return
+        }
+        guard let state = try? JSONDecoder().decode(FileState.self, from: data) else {
+            ledgerState = .corrupt
             return
         }
         windows = Dictionary(
@@ -359,7 +477,27 @@ actor SearchQuotaStore {
         )
         automaticDayStart = state.automaticDayStart
         automaticSearchCount = state.automaticSearchCount
+        ledgerState = .available
         rollAutomaticDay(to: now())
+    }
+
+    /// Recovers a transient ledger problem without a relaunch. A read failure
+    /// is re-read; a failed write is retried with the counters already held in
+    /// memory, so a retry never double-counts a dispatch.
+    private func retryLedgerIfPossible() {
+        switch ledgerState {
+        case .ioUnavailable:
+            // Re-reading is safe only before manual traffic has been counted
+            // in memory; otherwise it would replace those counts with older
+            // on-disk numbers. A relaunch starts from the file again.
+            guard !countedWhileReadFailed else { return }
+            loaded = false
+            loadIfNeeded()
+        case .persistenceFailed:
+            _ = persist()
+        case .missing, .available, .corrupt, .unsupportedVersion:
+            break
+        }
     }
 
     private func rollAutomaticDay(to date: Date) {
@@ -369,16 +507,32 @@ actor SearchQuotaStore {
         automaticSearchCount = 0
     }
 
-    private func persist() {
-        guard let fileURL else { return }
+    @discardableResult
+    private func persist() -> Bool {
+        guard let fileURL else { return true }
+        // Never replace bytes this build could not read: a corrupt file is
+        // evidence for a later repair, and a newer version belongs to a newer
+        // build. The in-memory counters still guard this session.
+        guard ledgerState.allowsRewrite else { return false }
         let state = FileState(
             version: Self.currentVersion,
             providers: Dictionary(uniqueKeysWithValues: windows.map { ($0.key.rawValue, $0.value) }),
             automaticDayStart: automaticDayStart,
             automaticSearchCount: automaticSearchCount
         )
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        // Quota counters are a guardrail; a failed write must not fail a search.
-        try? PrivateFile.write(data, to: fileURL, durable: false)
+        guard let data = try? JSONEncoder().encode(state) else { return false }
+        do {
+            try PrivateFile.write(data, to: fileURL, durable: false)
+            ledgerState = .available
+            countedWhileReadFailed = false
+            return true
+        } catch {
+            // The private writer renames last, so a failure leaves the previous
+            // counters intact. Automatic dispatch is refused and rolled back
+            // by the caller; manual traffic stays available and its next write
+            // retries this one.
+            ledgerState = .persistenceFailed
+            return false
+        }
     }
 }

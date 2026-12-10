@@ -44,6 +44,30 @@ enum ResearchClearIntentLoad {
     case unsupportedVersion
 }
 
+/// How a durable intent relates to the generation already published by the
+/// workspace layer. `.stale` is never allowed to become a new destructive
+/// operation; only a freshly explicit user request may start a new one.
+enum ResearchClearIntentDecision: Equatable, Sendable {
+    case new
+    case replay(ResearchClearIntent)
+    case stale(ResearchClearIntent)
+}
+
+extension ResearchClearIntent {
+    static func decision(
+        existing: ResearchClearIntent?,
+        durableGeneration: Int
+    ) -> ResearchClearIntentDecision {
+        guard let existing, existing.generation > 0 else { return .new }
+        if existing.generation < durableGeneration {
+            // The workspace already published a newer clear. Replaying this
+            // older operation would delete history created after that clear.
+            return .stale(existing)
+        }
+        return .replay(existing)
+    }
+}
+
 struct ResearchClearResult: Sendable, Equatable {
     var recordsRemoved = 0
     var cacheCleared = false
@@ -66,7 +90,15 @@ final class ResearchClearIntentStore: Sendable {
     func load() -> ResearchClearIntentLoad {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return .none }
         _ = PrivateFile.tightenExistingFile(fileURL)
-        guard let data = try? Data(contentsOf: fileURL) else { return .none }
+        guard let data = try? Data(contentsOf: fileURL) else {
+            // The file exists but cannot be read. Treat it as a damaged intent
+            // so automation pauses instead of re-importing what the user asked
+            // to discard. The retry write fails closed if the file is still
+            // unreadable.
+            return .pending(
+                ResearchClearIntent.make(generation: 0, at: Date())
+            )
+        }
         guard
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let version = object["version"] as? Int
@@ -78,6 +110,12 @@ final class ResearchClearIntentStore: Sendable {
             )
         }
         guard version <= ResearchClearIntent.currentVersion else {
+            return .unsupportedVersion
+        }
+        // A stage this build does not know is a newer operation, not damage.
+        // Guessing would delete data with the wrong semantics.
+        if let rawStage = object["stage"] as? String,
+           ResearchClearIntent.Stage(rawValue: rawStage) == nil {
             return .unsupportedVersion
         }
         guard let intent = try? JSONDecoder().decode(ResearchClearIntent.self, from: data) else {
@@ -98,5 +136,20 @@ final class ResearchClearIntentStore: Sendable {
     func clear() throws {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         try FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// Moves a proven-stale intent out of the active path without deleting it
+    /// or touching research history. The original bytes stay available for
+    /// diagnosis; automation can resume because `.load()` now sees `.none`.
+    @discardableResult
+    func archiveStale() throws -> URL? {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let directory = fileURL.deletingLastPathComponent()
+        let stamp = Int(Date().timeIntervalSince1970)
+        let target = directory.appendingPathComponent(
+            "clear-intent.stale-\(stamp)-\(UUID().uuidString).json"
+        )
+        try FileManager.default.moveItem(at: fileURL, to: target)
+        return target
     }
 }

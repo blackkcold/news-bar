@@ -1477,19 +1477,22 @@ actor WeiboMonitorService {
 
     // MARK: - Snapshot
 
-    func snapshot() -> WeiboMonitorSnapshot {
+    func snapshot(now: Date = Date()) -> WeiboMonitorSnapshot {
         let unread = postsByUID.values.reduce(0) { partial, posts in
             partial + posts.reduce(0) {
                 $0 + (($1.read || $1.isCollapsedByRelevance) ? 0 : 1)
             }
         }
         let calendar = Calendar.current
-        let dayStart = calendar.startOfDay(for: lastTickAt ?? Date())
+        let dayStart = calendar.startOfDay(for: lastTickAt ?? now)
         let todayCount = postsByUID.values.reduce(0) { partial, posts in
             partial + posts.reduce(0) { $0 + ($1.createdAt >= dayStart ? 1 : 0) }
         }
+        // One `now` for the whole snapshot: two separate wall-clock reads made
+        // `nextCheckAt` and `pausedUntil` disagree, and made two consecutive
+        // snapshots of the same state compare unequal.
         let next = users
-            .filter { $0.enabled && !$0.isPaused(now: Date()) }
+            .filter { $0.enabled && !$0.isPaused(now: now) }
             .map(\.nextDueAt)
             .min()
         let pauseCandidates = [globalPausedUntil, globalCooldownUntil, authPausedUntil, circuit.openUntilDate]

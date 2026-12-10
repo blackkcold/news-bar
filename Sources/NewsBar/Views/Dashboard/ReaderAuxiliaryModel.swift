@@ -27,7 +27,9 @@ struct ReaderOverviewContext: Equatable {
 @Observable
 final class ReaderAuxiliaryModel {
     private(set) var tab: ReaderAuxiliaryTab?
-    var searchSurface: QuickSearchSurface = .ai
+    /// Kept for the internal legacy routing switch. The visible search surface
+    /// is local-first and never asks the reader to choose a mode up front.
+    var searchSurface: QuickSearchSurface = .local
     var archiveReplay: AISearchArchiveEntry?
     private(set) var overviewContext: ReaderOverviewContext?
     private(set) var overviewInput: PageSummaryInput?

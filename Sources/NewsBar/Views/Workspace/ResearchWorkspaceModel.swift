@@ -632,7 +632,11 @@ final class ResearchWorkspaceModel {
             )
             guard revision == selectionRevision, selectedSubjectID == subject.id else { return }
             if settings.researchMarkReadOnOpen, record.status.marksReadOnOpen {
-                _ = await researchStore.markReadOnOpen(id: record.id, at: Date())
+                if case .updated = await researchStore.markReadOnOpen(id: record.id, at: Date()) {
+                    // Read state is a light projection; it must not rebuild the
+                    // search index just to flip one flag.
+                    await searchService.recordDidChange(recordID: record.id)
+                }
             }
         } else {
             reusePreview = nil
@@ -1396,7 +1400,18 @@ final class ResearchWorkspaceModel {
                 Task { @MainActor [weak self] in
                     guard let self,
                           changedID == nil || self.detail?.research?.id == changedID else { return }
-                    self.scheduleDataRefresh()
+                    if let changedID {
+                        // Progress ticks and read flips stay out of the search
+                        // index; only a publication/rename invalidates it.
+                        await self.searchService.recordDidChange(recordID: changedID)
+                    }
+                    self.scheduleDataRefresh(
+                        reconcile: true,
+                        // The service above already decided whether search
+                        // content changed, so this refresh never rebuilds the
+                        // whole index behind a progress notification.
+                        reloadSearchIndex: changedID == nil
+                    )
                 }
             }
         )
@@ -1427,8 +1442,12 @@ final class ResearchWorkspaceModel {
     }
 
     /// One pending task, no polling. Coalesces bursts of record/event writes
-    /// into one reconcile and one index refresh.
-    private func scheduleDataRefresh() {
+    /// into one reconcile and, when the source change requires it, one index
+    /// refresh.
+    private func scheduleDataRefresh(
+        reconcile: Bool = true,
+        reloadSearchIndex: Bool = true
+    ) {
         guard hasLoaded else { return }
         refreshTask?.cancel()
         refreshTask = Task { @MainActor [weak self] in
@@ -1438,7 +1457,10 @@ final class ResearchWorkspaceModel {
                 return
             }
             guard let self, !Task.isCancelled else { return }
-            await self.refreshFromStores(reconcile: true)
+            await self.refreshFromStores(
+                reconcile: reconcile,
+                reloadSearchIndex: reloadSearchIndex
+            )
         }
     }
 

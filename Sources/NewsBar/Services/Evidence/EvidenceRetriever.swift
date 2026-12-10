@@ -50,7 +50,10 @@ enum EvidenceRetriever {
         let startUsed = ticket.used
         let cap = max(1, candidateCap)
         var scores: [String: Int] = [:]
+        var onTopicByURL: [String: Bool] = [:]
         var pool: [String: EvidencePageCandidate] = [:]
+        let topic = plan.queries.first(where: { $0.role == .original })?.text
+            ?? plan.queries.first?.text
 
         for query in plan.queries {
             if Task.isCancelled { break }
@@ -71,9 +74,20 @@ enum EvidenceRetriever {
 
                 for hit in hits {
                     let key = hit.canonicalURL
-                    let score = min(max(1, hit.providerRank), 99) + query.role.rankBonus
+                    // Lower is better. Source tier and topic coverage are added
+                    // to the existing provider-rank + role contract; the router
+                    // and its failover order are untouched.
+                    let score = EvidenceCandidateRanker.score(
+                        hit: hit,
+                        roleBonus: query.role.rankBonus,
+                        topic: topic
+                    )
                     if let current = scores[key], current <= score { continue }
                     scores[key] = score
+                    onTopicByURL[key] = EvidenceCandidateRanker.isOnTopic(
+                        hit: hit,
+                        topic: topic
+                    )
                     pool[key] = EvidencePageCandidate(hit: hit, discoveredBy: query.role)
                 }
             } catch is CancellationError {
@@ -90,12 +104,30 @@ enum EvidenceRetriever {
 
         result.uniqueCount = pool.count
         let ordered = pool.values.sorted { lhs, rhs in
-            let left = scores[lhs.hit.canonicalURL] ?? 0
-            let right = scores[rhs.hit.canonicalURL] ?? 0
+            let leftURL = lhs.hit.canonicalURL
+            let rightURL = rhs.hit.canonicalURL
+            // A page that shares the topic is a better reading candidate than
+            // an off-topic page with a stronger domain. Tier only decides
+            // inside each group, through `EvidenceCandidateRanker.score`.
+            let leftOnTopic = onTopicByURL[leftURL] ?? false
+            let rightOnTopic = onTopicByURL[rightURL] ?? false
+            if leftOnTopic != rightOnTopic { return leftOnTopic }
+            let left = scores[leftURL] ?? 0
+            let right = scores[rightURL] ?? 0
             if left != right { return left < right }
-            return lhs.hit.canonicalURL < rhs.hit.canonicalURL
+            return leftURL < rightURL
         }
-        result.candidates = Array(ordered.prefix(cap))
+        // A single prolific domain must not fill every reading slot. The
+        // overflow stays available after the first pass, so this is ordering,
+        // not dropping. `diverse` is a generic two-pass domain cap shared with
+        // the reader's web-link ordering — it carries no ranking policy; the
+        // evidence score itself lives in `EvidenceCandidateRanker`.
+        let diversified = QuickSearchRanker.diverse(
+            ordered,
+            maxPerDomain: 2,
+            domain: { $0.hit.domain }
+        )
+        result.candidates = Array(diversified.prefix(cap))
         result.attemptsUsed = max(0, ticket.used - startUsed)
         result.searchUnavailable = !result.outcomes.isEmpty
             && result.outcomes.allSatisfy(\.failed)

@@ -478,6 +478,7 @@ struct DashboardAdaptiveRSSMasonryFeed: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.displayScale) private var displayScale
     @State private var cachedSourceSummaries: [(name: String, count: Int)] = []
     @State private var revealedLimit: Int?
     @State private var measuredWidth: CGFloat = 0
@@ -546,12 +547,24 @@ struct DashboardAdaptiveRSSMasonryFeed: View {
             width: effectiveLayoutWidth,
             prefersSingleColumn: voiceOverEnabled
         )
+        // The cover fills the column at its full width, so the column width is
+        // the slot the decode has to satisfy. Computing it once per plan keeps
+        // the whole column on a single cache identity instead of asking the
+        // cache again for every card.
+        let thumbnailPixelSize = ImageCache.pixelSize(
+            forPoints: plan.columnWidth,
+            displayScale: displayScale
+        )
         return HStack(alignment: .top, spacing: WaterfallLayout.columnSpacing) {
             ForEach(Array(plan.columns.enumerated()), id: \.offset) { _, indexes in
                 LazyVStack(spacing: WaterfallLayout.cardSpacing) {
                     ForEach(indexes.map { items[$0] }) { item in
-                        DashboardRSSMasonryCard(item: item, reduceMotion: reduceMotion)
-                            .frame(width: plan.columnWidth, alignment: .top)
+                        DashboardRSSMasonryCard(
+                            item: item,
+                            reduceMotion: reduceMotion,
+                            maxPixelSize: thumbnailPixelSize
+                        )
+                        .frame(width: plan.columnWidth, alignment: .top)
                     }
                 }
                 .frame(width: plan.columnWidth, alignment: .topLeading)
@@ -738,10 +751,18 @@ struct DashboardAdaptiveRSSMasonryFeed: View {
 private struct DashboardRSSMasonryCard: View {
     let item: NewsItem
     let reduceMotion: Bool
+    /// Decoded thumbnail max pixel dimension for this card's column width; see
+    /// `ImageCache.pixelSize(forPoints:displayScale:)`. Part of both the task
+    /// and the cache identity so a wider column never reuses a blurrier decode.
+    let maxPixelSize: Int
 
     @Environment(\.accessibilityReduceMotion) private var environmentReduceMotion
     @Environment(AppSettings.self) private var settings
     @State private var imagePhase: DashboardRemoteImagePhase = .idle
+    /// URL the bitmap in `imagePhase` belongs to. `NewsItem.id` is built from
+    /// the article URL, so the same card keeps its state when a refresh swaps
+    /// `imageURL`; only a bitmap whose URL still matches may be shown.
+    @State private var displayedImageURL: String?
     @State private var isHovering = false
 
     private var isRetro: Bool { settings.appTheme == .retroEditorial }
@@ -756,6 +777,10 @@ private struct DashboardRSSMasonryCard: View {
 
     private var hasRemoteImage: Bool {
         item.imageURL.flatMap(URL.init(string:)) != nil
+    }
+
+    private var imageRequestKey: String {
+        "\(item.imageURL ?? "")|px-\(maxPixelSize)"
     }
 
     private var headerBackground: Color {
@@ -808,7 +833,7 @@ private struct DashboardRSSMasonryCard: View {
             }
             .padding(12)
         }
-        .task(id: item.imageURL) {
+        .task(id: imageRequestKey) {
             await loadImage()
         }
     }
@@ -830,7 +855,7 @@ private struct DashboardRSSMasonryCard: View {
         ZStack(alignment: .topLeading) {
             headerBackground
 
-            if case .loaded(let image) = imagePhase {
+            if case .loaded(let image) = imagePhase, displayedImageURL == item.imageURL {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -936,10 +961,23 @@ private struct DashboardRSSMasonryCard: View {
             return
         }
 
-        imagePhase = .loading
-        let loadedImage = await ImageCache.shared.image(for: url)
+        // A resize can move the column into a new pixel bucket. Keep the bitmap
+        // already on screen until the sharper decode arrives: dropping back to
+        // the placeholder would flash a whole column during a live resize. Only
+        // a bitmap decoded for this same URL may be kept; a swapped image URL
+        // starts from the placeholder so a stale cover is never shown.
+        let keepsCurrentImage: Bool
+        if case .loaded = imagePhase, displayedImageURL == urlString {
+            keepsCurrentImage = true
+        } else {
+            keepsCurrentImage = false
+            imagePhase = .loading
+        }
+        let loadedImage = await ImageCache.shared.image(for: url, maxPixelSize: maxPixelSize)
+        guard !Task.isCancelled else { return }
 
         if let loadedImage {
+            displayedImageURL = urlString
             if effectiveReduceMotion {
                 imagePhase = .loaded(loadedImage)
             } else {
@@ -947,6 +985,9 @@ private struct DashboardRSSMasonryCard: View {
                     imagePhase = .loaded(loadedImage)
                 }
             }
+        } else if keepsCurrentImage {
+            // The new bucket failed but the bitmap on screen was decoded for
+            // this URL, so keep it rather than reverting to the error state.
         } else {
             imagePhase = .failed
         }

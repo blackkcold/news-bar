@@ -22,6 +22,14 @@ actor WorkspaceSearchIndex {
     /// Bumped by `beginRebuild` and `reset`. A rebuild started before a clear
     /// cannot publish its stale snapshot.
     private var generation = 0
+    /// Semantic digest of the authoritative input that produced `documents`.
+    /// In-memory only: a snapshot loaded from disk is never trusted as proof
+    /// that its source records are current, so the first reload of a session
+    /// always rebuilds once. Afterwards an unchanged digest skips both the
+    /// rebuild and the index write.
+    private var committedSourceDigest: String?
+    /// Diagnostic/test counter: number of snapshots actually published.
+    private(set) var rebuildCount = 0
 
     init(fileURL: URL = ResearchPaths.workspaceSearchIndexFile) {
         self.fileURL = fileURL
@@ -32,12 +40,22 @@ actor WorkspaceSearchIndex {
         return generation
     }
 
+    /// Whether the authoritative input changed since the last published
+    /// snapshot in this session. A digest loaded from disk intentionally does
+    /// not count: the record file layer cannot prove an old snapshot still
+    /// matches the records it was built from.
+    func needsRebuild(sourceDigest: String) -> Bool {
+        loadIfNeeded()
+        return committedSourceDigest != sourceDigest
+    }
+
     func rebuild(
         subjects: [WorkspaceSubject],
         records: [ResearchRecord],
         events: [NewsEvent],
         answers: [AISearchArchiveEntry],
         now: Date,
+        sourceDigest: String,
         generation expected: Int
     ) async -> Bool {
         var docs: [String: WorkspaceSearchDocument] = [:]
@@ -69,7 +87,8 @@ actor WorkspaceSearchIndex {
                     title: subject.title,
                     body: Self.snippet(aliasText),
                     url: nil,
-                    updatedAt: subject.lastActivityAt
+                    updatedAt: subject.lastActivityAt,
+                    aliases: aliasText
                 )
             )
         }
@@ -97,7 +116,8 @@ actor WorkspaceSearchIndex {
                     title: record.topic,
                     body: Self.snippet(body),
                     url: record.seed.url,
-                    updatedAt: report.generatedAt ?? record.updatedAt
+                    updatedAt: report.generatedAt ?? record.updatedAt,
+                    publishedAt: report.generatedAt
                 )
             )
 
@@ -113,7 +133,8 @@ actor WorkspaceSearchIndex {
                         title: item.title.isEmpty ? item.domain : item.title,
                         body: Self.snippet(item.quote),
                         url: item.url,
-                        updatedAt: item.publishedAt ?? item.fetchedAt
+                        updatedAt: item.publishedAt ?? item.fetchedAt,
+                        publishedAt: item.publishedAt
                     )
                 )
             }
@@ -134,7 +155,8 @@ actor WorkspaceSearchIndex {
                         title: item.title.isEmpty ? item.sourceName : item.title,
                         body: Self.snippet(item.excerpt),
                         url: item.url,
-                        updatedAt: item.publishedAt ?? item.fetchedAt
+                        updatedAt: item.publishedAt ?? item.fetchedAt,
+                        publishedAt: item.publishedAt
                     )
                 )
             }
@@ -148,7 +170,8 @@ actor WorkspaceSearchIndex {
             let body = ([entry.answer.oneLine]
                 + entry.answer.blocks.map { block in
                     [block.heading, block.body].compactMap { $0 }.joined(separator: " ")
-                })
+                }
+                + entry.answer.sources.map(\.title))
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
             insert(
@@ -159,14 +182,17 @@ actor WorkspaceSearchIndex {
                     title: entry.query,
                     body: Self.snippet(body),
                     url: entry.pageURL,
-                    updatedAt: entry.createdAt
+                    updatedAt: entry.createdAt,
+                    publishedAt: entry.createdAt
                 )
             )
         }
 
         guard expected == generation else { return false }
         documents = docs
+        committedSourceDigest = sourceDigest
         loaded = true
+        rebuildCount += 1
         persist(now: now)
         return true
     }
@@ -176,18 +202,23 @@ actor WorkspaceSearchIndex {
         for document in newDocuments {
             documents[document.id] = document
         }
+        // The caller changed documents outside a full rebuild, so the digest
+        // no longer describes this snapshot.
+        committedSourceDigest = nil
         persist(now: Date())
     }
 
     func remove(subjectID: String) async {
         loadIfNeeded()
         documents = documents.filter { $0.value.subjectID != subjectID }
+        committedSourceDigest = nil
         persist(now: Date())
     }
 
     func reset() async {
         generation += 1
         documents.removeAll()
+        committedSourceDigest = nil
         loaded = true
         try? FileManager.default.removeItem(at: fileURL)
     }
@@ -198,51 +229,90 @@ actor WorkspaceSearchIndex {
         limit: Int
     ) async -> WorkspaceSearchResponse {
         loadIfNeeded()
-        let query = TopicFingerprint.normalized(text)
+        let query = QuickSearchText.makeQuery(text)
         guard !query.isEmpty else {
             return WorkspaceSearchResponse(results: [], isLocalOnly: true, truncated: false)
         }
-        let tokens = query.split(separator: " ").map(String.init)
 
-        var matches: [(document: WorkspaceSearchDocument, score: Double)] = []
+        var primary: [ScoredDocument] = []
+        var partial: [ScoredDocument] = []
         for document in documents.values {
             guard scopes.contains(Self.scope(for: document.kind)) else { continue }
-            let title = TopicFingerprint.normalized(document.title)
-            let body = TopicFingerprint.normalized(document.body)
-            var score: Double = 0
-            if title.hasPrefix(query) {
-                score = 300
-            } else if title.contains(query) {
-                score = 200
-            } else if body.contains(query) {
-                score = 100
-            } else if !tokens.isEmpty,
-                      tokens.allSatisfy({ title.contains($0) || body.contains($0) }) {
-                score = 40
+            guard let match = QuickSearchRanker.match(
+                query: query,
+                title: document.title,
+                aliases: (document.aliases ?? "")
+                    .components(separatedBy: "·")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty },
+                body: document.body,
+                url: document.url
+            ) else { continue }
+            let scored = ScoredDocument(document: document, match: match)
+            if match.quality.isPartial {
+                partial.append(scored)
+            } else {
+                primary.append(scored)
             }
-            guard score > 0 else { continue }
-            matches.append((document, score))
         }
 
-        matches.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.document.updatedAt != rhs.document.updatedAt {
-                return lhs.document.updatedAt > rhs.document.updatedAt
-            }
-            return lhs.document.id < rhs.document.id
-        }
+        primary.sort(by: Self.sort)
+        partial.sort(by: Self.sort)
 
         let capped = max(0, limit)
-        let visible = matches.prefix(capped)
-        let results = visible.compactMap { Self.result(from: $0.document) }
+        let visiblePrimary = Array(primary.prefix(capped))
+        let visiblePartial = Array(partial.prefix(capped))
         return WorkspaceSearchResponse(
-            results: results,
+            results: visiblePrimary.compactMap { Self.result(from: $0) },
             isLocalOnly: true,
-            truncated: matches.count > capped
+            truncated: primary.count > capped,
+            partialResults: visiblePartial.compactMap { Self.result(from: $0) },
+            metadata: Self.metadata(for: visiblePrimary + visiblePartial)
         )
     }
 
     // MARK: - Persistence
+
+    private struct ScoredDocument {
+        let document: WorkspaceSearchDocument
+        let match: QuickSearchMatch
+    }
+
+    private static func sort(_ lhs: ScoredDocument, _ rhs: ScoredDocument) -> Bool {
+        if lhs.match.quality != rhs.match.quality {
+            return lhs.match.quality > rhs.match.quality
+        }
+        if lhs.match.score != rhs.match.score {
+            return lhs.match.score > rhs.match.score
+        }
+        if lhs.document.updatedAt != rhs.document.updatedAt {
+            return lhs.document.updatedAt > rhs.document.updatedAt
+        }
+        return lhs.document.id < rhs.document.id
+    }
+
+    private static func metadata(
+        for scored: [ScoredDocument]
+    ) -> [String: WorkspaceSearchResultMetadata] {
+        var output: [String: WorkspaceSearchResultMetadata] = [:]
+        for item in scored {
+            guard let result = result(from: item) else { continue }
+            let url = item.document.url ?? ""
+            let sourceName = url.isEmpty
+                ? nil
+                : SourceTierCatalog.registrableDomain(URL(string: url)?.host ?? "")
+            output[result.id] = WorkspaceSearchResultMetadata(
+                resultID: result.id,
+                snippet: item.match.snippet,
+                sourceName: sourceName?.isEmpty == false ? sourceName : nil,
+                publishedAt: item.document.publishedAt,
+                isRead: nil,
+                quality: item.match.quality,
+                identityKey: url.isEmpty ? nil : ContentIdentity.canonicalURL(url)
+            )
+        }
+        return output
+    }
 
     private func loadIfNeeded() {
         guard !loaded else { return }
@@ -280,13 +350,15 @@ actor WorkspaceSearchIndex {
         }
     }
 
-    private static func result(from document: WorkspaceSearchDocument) -> WorkspaceSearchResult? {
+    private static func result(from scored: ScoredDocument) -> WorkspaceSearchResult? {
+        let document = scored.document
+        let snippet = scored.match.snippet.isEmpty ? document.body : scored.match.snippet
         switch document.kind {
         case .subject:
             return .subject(
                 id: document.subjectID ?? document.id,
                 title: document.title,
-                snippet: document.body,
+                snippet: snippet,
                 isFollowed: false
             )
         case .report:
@@ -294,7 +366,7 @@ actor WorkspaceSearchIndex {
                 recordID: String(document.id.dropFirst("report:".count)),
                 subjectID: document.subjectID ?? "",
                 title: document.title,
-                snippet: document.body,
+                snippet: snippet,
                 generatedAt: document.updatedAt
             )
         case .evidence:
@@ -302,14 +374,14 @@ actor WorkspaceSearchIndex {
                 id: document.id,
                 subjectID: document.subjectID ?? "",
                 title: document.title,
-                snippet: document.body,
+                snippet: snippet,
                 url: document.url ?? ""
             )
         case .answer:
             return .answer(
                 id: document.id,
                 query: document.title,
-                snippet: document.body,
+                snippet: snippet,
                 createdAt: document.updatedAt
             )
         }

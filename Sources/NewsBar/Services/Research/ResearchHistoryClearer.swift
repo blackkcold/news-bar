@@ -6,10 +6,12 @@ import Foundation
 /// Order is part of the contract:
 /// 1. durable intent
 /// 2. stop research
-/// 3. cache (search + pages)
-/// 4. authoritative records
-/// 5. legacy artifacts (notification de-duplication and interest data stay)
-/// 6. verify, then remove the intent last
+/// 3. withdraw research-owned pending notifications
+/// 4. cache (search + pages)
+/// 5. authoritative records
+/// 6. workspace versions/state/links
+/// 7. legacy artifacts (notification de-duplication and interest data stay)
+/// 8. verify, then remove the intent last
 @MainActor
 struct ResearchHistoryClearer {
     let store: any ResearchPersisting
@@ -19,14 +21,31 @@ struct ResearchHistoryClearer {
     /// Returns `true` only when the cleared artifact set was durably written.
     var clearArtifacts: () async -> Bool
     var verifyArtifactsCleared: () -> Bool
-    /// Clears the separate workspace version/index layer. Defaulted so existing
-    /// call sites keep compiling; the production path wires it to
-    /// `WorkspaceSubjectStore.applyHistoryClear`.
-    var clearWorkspace: () async -> Bool = { true }
+    /// Removes research-owned pending system notifications and app queue rows
+    /// without touching event/news dedup keys or the repeating daily schedule.
+    /// Defaulted to failure so an unwired call site cannot claim a withdrawal.
+    var withdrawResearchNotifications: () async -> Bool = { false }
+    /// Clears the separate workspace version/index layer. `.cleared` and
+    /// `.alreadyEmpty` are the only successful outcomes; a skip that was not
+    /// verified empty fails the clear so the intent can retry. Defaulted to
+    /// `.blocked` so an unwired call site fails closed.
+    var clearWorkspace: () async -> WorkspaceHistoryClearOutcome = { .blocked }
 
     func run(existing: ResearchClearIntent?, generation: Int) async -> ResearchClearResult {
-        var intent = existing ?? ResearchClearIntent.make(generation: generation, at: Date())
-        intent.generation = generation
+        var intent: ResearchClearIntent
+        if let existing {
+            // A replay keeps its operation identity. Only a damaged intent
+            // (no generation) may adopt the caller's monotonic generation.
+            intent = existing
+            if intent.generation <= 0 {
+                intent.generation = max(1, generation)
+            }
+        } else {
+            intent = ResearchClearIntent.make(
+                generation: max(1, generation),
+                at: Date()
+            )
+        }
         intent.stage = .prepared
         do {
             try intentStore.save(intent)
@@ -37,6 +56,14 @@ struct ResearchHistoryClearer {
         cancelResearch()
 
         var result = ResearchClearResult()
+
+        // Withdraw research-owned pending notifications before their source
+        // records disappear. A failure keeps the intent pending and surfaces as
+        // a retry instead of silently leaving stale research payloads queued.
+        guard await withdrawResearchNotifications() else {
+            result.error = "research notifications could not be withdrawn"
+            return result
+        }
 
         // Persist the one-time import marker before anything is deleted. If
         // this write fails, the flow stops here: artifacts are still intact
@@ -69,7 +96,8 @@ struct ResearchHistoryClearer {
         }
         advance(&intent, to: .recordsDeleted)
 
-        guard await clearWorkspace() else {
+        let workspace = await clearWorkspace()
+        guard workspace.isSuccess else {
             result.error = "workspace versions/index were not cleared"
             return result
         }
@@ -90,6 +118,8 @@ struct ResearchHistoryClearer {
             result.error = "clear verification failed"
             return result
         }
+        // Keep the operation identity on the final write so a crash after the
+        // verification cannot start a different replay.
         intent.stage = .verified
         do {
             try intentStore.save(intent)

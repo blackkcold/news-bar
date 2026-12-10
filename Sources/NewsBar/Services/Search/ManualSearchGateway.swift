@@ -20,7 +20,8 @@ struct ManualSearchGateway: Sendable {
         text: String,
         language: AppLanguage,
         enabledProviders: Set<SearchProviderID>,
-        keys: [SearchProviderID: String]
+        keys: [SearchProviderID: String],
+        recency: SearchRecency = .month
     ) async throws -> SearchBatch {
         let sanitizedText = SecurityPolicies.sanitizeUserInput(text)
         guard !sanitizedText.isEmpty else {
@@ -28,9 +29,11 @@ struct ManualSearchGateway: Sendable {
                 SearchProviderFailure(provider: nil, reason: .emptyQuery),
             ])
         }
+        // Eight results and six attempts are the manual-search contract. A
+        // widened recency window changes the query text/window only.
         let query = SearchQuery(
             text: sanitizedText,
-            recency: .month,
+            recency: recency,
             language: language.bcp47,
             maxResults: 8
         )
@@ -39,6 +42,9 @@ struct ManualSearchGateway: Sendable {
             keys: keys
         )
 
+        // One user action is one dispatch budget. Widening the recency window
+        // changes the query, never the number of attempts: a "past year"
+        // search still uses the same six-slot ticket and three-provider cap.
         return try await router.search(
             query,
             configuration: configuration,
