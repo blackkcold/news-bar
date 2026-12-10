@@ -17,9 +17,18 @@ enum NewsEventStoreError: LocalizedError, Equatable {
 }
 
 extension Notification.Name {
-    /// Posted after the event snapshot is durably written. The workspace uses
-    /// this to coalesce one reconcile; it is not a UI state channel.
+    /// Posted after a durable write that changed what the event snapshot
+    /// contributes to search, the workspace index and research association.
+    /// Diagnostics-only writes (tracking status, budget, cursors) stay silent:
+    /// those consumers must not reconcile for a schedule timestamp.
     static let newsEventsChanged = Notification.Name("newsEventsChanged")
+}
+
+extension NewsEventPersisting {
+    func saveTracking(status: NewsEventTrackingState, budget: NewsEventBudgetSnapshot) async throws {
+        try await saveTrackingState(status)
+        try await saveBudgetSnapshot(budget)
+    }
 }
 
 actor NewsEventStore: NewsEventPersisting {
@@ -95,6 +104,10 @@ actor NewsEventStore: NewsEventPersisting {
 
     private let fileURL: URL
     private var cachedSnapshot: Snapshot?
+    /// Corrupt or newer-version bytes are stable: retrying the same read can
+    /// only fail again, and re-reading a large rejected file on every tick is
+    /// pure work. A transient read failure is deliberately not cached.
+    private var cachedLoadFailure: NewsEventStoreError?
 
     init(fileURL: URL? = nil) {
         if let fileURL {
@@ -124,6 +137,9 @@ actor NewsEventStore: NewsEventPersisting {
         guard snapshot.events[event.id] != nil || snapshot.events.count < Self.maximumEvents else {
             throw NewsEventStoreError.capacityLimited
         }
+        // Callers re-run normalization on every pass; an identical record is
+        // not a write.
+        guard snapshot.events[event.id] != event else { return }
         snapshot.events[event.id] = event
         try commit(snapshot)
     }
@@ -157,7 +173,7 @@ actor NewsEventStore: NewsEventPersisting {
                 && (existing.checkedAt == nil || incomingCheck > existingCheck)
             let incomingAttemptIsNewer = cursor.attemptedAt != nil
                 && (existing.attemptedAt == nil || incomingAttempt > existingAttempt)
-            snapshot.feedCursors[cursor.sourceID] = NewsEventFeedCursor(
+            let merged = NewsEventFeedCursor(
                 sourceID: cursor.sourceID,
                 eTag: incomingCheckIsNewer ? (cursor.eTag ?? existing.eTag) : existing.eTag,
                 lastModified: incomingCheckIsNewer ? (cursor.lastModified ?? existing.lastModified) : existing.lastModified,
@@ -167,6 +183,10 @@ actor NewsEventStore: NewsEventPersisting {
                 failureCount: incomingAttemptIsNewer ? cursor.failureCount : existing.failureCount,
                 lastError: incomingAttemptIsNewer ? cursor.lastError : existing.lastError
             )
+            // Same validators, same check time: the durable copy already says
+            // exactly this, so the whole snapshot need not be rewritten.
+            guard merged != existing else { return }
+            snapshot.feedCursors[cursor.sourceID] = merged
         } else {
             snapshot.feedCursors[cursor.sourceID] = cursor
         }
@@ -194,6 +214,8 @@ actor NewsEventStore: NewsEventPersisting {
 
     func saveTrackingState(_ state: NewsEventTrackingState) async throws {
         var snapshot = try loadSnapshot()
+        // A tick that found nothing to do must not rewrite every event record.
+        guard snapshot.trackingState != state else { return }
         snapshot.trackingState = state
         try commit(snapshot)
     }
@@ -204,7 +226,18 @@ actor NewsEventStore: NewsEventPersisting {
 
     func saveBudgetSnapshot(_ snapshotValue: NewsEventBudgetSnapshot) async throws {
         var snapshot = try loadSnapshot()
+        guard snapshot.budgetSnapshot != snapshotValue else { return }
         snapshot.budgetSnapshot = snapshotValue
+        try commit(snapshot)
+    }
+
+    /// Tracking state and budget usually move together at the end of a pass.
+    /// Writing them one at a time serialized the whole event snapshot twice.
+    func saveTracking(status: NewsEventTrackingState, budget: NewsEventBudgetSnapshot) async throws {
+        var snapshot = try loadSnapshot()
+        guard snapshot.trackingState != status || snapshot.budgetSnapshot != budget else { return }
+        snapshot.trackingState = status
+        snapshot.budgetSnapshot = budget
         try commit(snapshot)
     }
 
@@ -268,14 +301,25 @@ actor NewsEventStore: NewsEventPersisting {
 
     private func loadSnapshot() throws -> Snapshot {
         if let cachedSnapshot { return cachedSnapshot }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        if let cachedLoadFailure { throw cachedLoadFailure }
+
+        // Read first; only a real "no such file" means an empty store. A
+        // permission or volume error must not look like an empty history: a
+        // later tick would otherwise persist a snapshot that drops it.
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError
+            where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
             let empty = Snapshot.empty()
             cachedSnapshot = empty
             return empty
+        } catch {
+            // Transient. Not cached, and nothing is written on this path.
+            throw NewsEventStoreError.corruptSnapshot(error.localizedDescription)
         }
 
         do {
-            let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let snapshot = try decoder.decode(Snapshot.self, from: data)
@@ -285,9 +329,12 @@ actor NewsEventStore: NewsEventPersisting {
             cachedSnapshot = snapshot
             return snapshot
         } catch let error as NewsEventStoreError {
+            cachedLoadFailure = error
             throw error
         } catch {
-            throw NewsEventStoreError.corruptSnapshot(error.localizedDescription)
+            let failure = NewsEventStoreError.corruptSnapshot(error.localizedDescription)
+            cachedLoadFailure = failure
+            throw failure
         }
     }
 
@@ -295,21 +342,61 @@ actor NewsEventStore: NewsEventPersisting {
         var snapshot = candidate
         snapshot.version = Self.currentVersion
         snapshot.updatedAt = Date()
+        let previousEvents = cachedSnapshot?.events
         do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
+            // Owner-only from the first byte: the snapshot holds notification
+            // dedupe keys and personal tracking state. The encoding format is
+            // unchanged (ISO-8601 dates, sorted keys), so existing readers and
+            // backups keep working.
+            try PrivateFile.ensureDirectory(fileURL.deletingLastPathComponent())
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.sortedKeys]
             let data = try encoder.encode(snapshot)
-            try data.write(to: fileURL, options: .atomic)
+            try PrivateFile.write(data, to: fileURL, durable: false)
             cachedSnapshot = snapshot
-            NotificationCenter.default.post(name: .newsEventsChanged, object: nil)
+            cachedLoadFailure = nil
+            if Self.contentChanged(from: previousEvents, to: snapshot.events) {
+                NotificationCenter.default.post(name: .newsEventsChanged, object: nil)
+            }
         } catch {
             throw NewsEventStoreError.persistenceFailed(error.localizedDescription)
         }
+    }
+
+    /// True when the write changed what search, the workspace index or research
+    /// association can read. Scheduler bookkeeping and notification dedupe are
+    /// deliberately excluded: they move on ordinary ticks and must not force a
+    /// workspace reconcile.
+    static func contentChanged(
+        from previous: [String: NewsEvent]?,
+        to current: [String: NewsEvent]
+    ) -> Bool {
+        guard let previous else { return !current.isEmpty }
+        guard previous.count == current.count else { return true }
+        for (id, event) in current {
+            guard let old = previous[id] else { return true }
+            if old != event, searchContent(old) != searchContent(event) { return true }
+        }
+        return false
+    }
+
+    private static func searchContent(_ event: NewsEvent) -> NewsEvent {
+        var copy = event
+        copy.nextCheckAt = nil
+        copy.expiresAt = nil
+        copy.provisionalCandidateExpiredAt = nil
+        copy.lastMajorProgressAt = nil
+        copy.trackingStatus = .scheduled
+        copy.trackingMessage = nil
+        copy.followupIndex = 0
+        copy.lastCheckedAt = nil
+        copy.notificationEligibility = .coreUnknown
+        copy.notificationKeys = []
+        copy.lastNotifiedAt = nil
+        copy.lastNotifiedFingerprint = nil
+        copy.notificationMessage = nil
+        return copy
     }
 
     private static func eventOrder(_ lhs: NewsEvent, _ rhs: NewsEvent) -> Bool {

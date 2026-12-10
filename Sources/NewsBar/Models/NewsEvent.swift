@@ -504,6 +504,10 @@ protocol NewsEventPersisting: Sendable {
     func saveTrackingState(_ state: NewsEventTrackingState) async throws
     func budgetSnapshot() async throws -> NewsEventBudgetSnapshot
     func saveBudgetSnapshot(_ snapshot: NewsEventBudgetSnapshot) async throws
+    /// One durable write for a pass that moved both values. A snapshot-backed
+    /// store overrides it; the default keeps the older pair of calls for
+    /// simple test doubles.
+    func saveTracking(status: NewsEventTrackingState, budget: NewsEventBudgetSnapshot) async throws
     func prune(now: Date, maximumEvents: Int, terminalRetention: TimeInterval) async throws -> NewsEventPruneResult
 }
 

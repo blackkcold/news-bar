@@ -641,6 +641,29 @@ struct WorkspaceSearchResponse: Sendable {
     var truncated: Bool
     var subjectTitles: [String: String] = [:]
     var activeResearchRuns: [WorkspaceSearchRunSnapshot] = []
+    /// Partial matches, kept out of the primary list so a whole-title hit is
+    /// never displaced by one shared term.
+    var partialResults: [WorkspaceSearchResult] = []
+    /// Display metadata keyed by `WorkspaceSearchResult.id`. Additive: a
+    /// caller that only reads `results` keeps working.
+    var metadata: [String: WorkspaceSearchResultMetadata] = [:]
+}
+
+struct WorkspaceSearchResultMetadata: Sendable, Equatable {
+    let resultID: String
+    let snippet: String
+    /// Registrable domain or source label when the document has one.
+    let sourceName: String?
+    /// Publisher/creation date from the stored document, never a fetch time
+    /// invented at search time.
+    let publishedAt: Date?
+    /// `nil` when the source has no read state.
+    let isRead: Bool?
+    let quality: QuickSearchMatchQuality
+    /// Canonical URL or report identity. Lets the unified list group the same
+    /// article found as news, archive and research evidence while keeping each
+    /// action separate.
+    let identityKey: String?
 }
 
 enum WorkspaceSearchDocumentKind: String, Codable, Sendable {
@@ -659,6 +682,12 @@ struct WorkspaceSearchDocument: Codable, Identifiable, Sendable {
     let body: String
     let url: String?
     let updatedAt: Date
+    /// Real publication/creation date, or `nil` when the source has none.
+    /// `updatedAt` is recency and is never shown as a publication date.
+    var publishedAt: Date? = nil
+    /// Subject aliases. Kept separate from the body so an exact alias hit
+    /// ranks as a title/entity hit instead of a body hit.
+    var aliases: String? = nil
 }
 
 // MARK: - Evidence fingerprint

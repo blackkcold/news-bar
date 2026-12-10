@@ -247,6 +247,73 @@ final class QuickSearchModelTests: XCTestCase {
         XCTAssertEqual(model.webHits, [hit])
         XCTAssertFalse(model.isSearching)
     }
+
+    func testCompletedWebAnswerBelongsToTheTabModelAndStaleTicketsAreIgnored() {
+        let model = QuickSearchModel()
+        model.query = "needle"
+
+        let first = model.beginWebSearch(query: "needle", recency: .month)
+        let second = model.beginWebSearch(query: "needle", recency: .week)
+
+        // The superseded ticket must not publish an answer.
+        model.completeWebSearch(first, cancelled: false)
+        XCTAssertFalse(model.hasCompletedWebAnswer(for: "needle"))
+
+        model.completeWebSearch(second, cancelled: false)
+        XCTAssertTrue(model.hasCompletedWebAnswer(for: "needle"))
+        XCTAssertEqual(model.webCompletedRecency, .week)
+        XCTAssertTrue(model.hasWebOutcome(for: "needle"))
+        XCTAssertFalse(model.hasWebOutcome(for: "other"))
+
+        // Closing and re-opening the rail keeps the same answer without a new
+        // dispatch; only an explicit clear removes it.
+        model.cancelWebSearch(clearCompleted: false)
+        XCTAssertTrue(model.hasCompletedWebAnswer(for: "needle"))
+        model.clearCompletedWebAnswer()
+        XCTAssertFalse(model.hasCompletedWebAnswer(for: "needle"))
+    }
+
+    func testWebOutcomeIsScopedToTheQueryThatProducedIt() {
+        let model = QuickSearchModel()
+        model.query = "first query"
+        let ticket = model.beginWebSearch(query: "first query", recency: .month)
+        model.completeWebSearch(ticket, cancelled: false)
+        XCTAssertTrue(model.hasWebOutcome(for: "first query"))
+
+        model.query = "second query"
+        model.clearCompletedWebAnswer()
+        XCTAssertFalse(model.hasWebOutcome(for: "first query"))
+        XCTAssertFalse(model.hasWebOutcome(for: "second query"))
+    }
+
+    func testPresentationSnapshotAppliesFiltersWithoutChangingMatches() {
+        let model = QuickSearchModel()
+        model.searchLocal(
+            query: "needle",
+            newsItems: [
+                NewsItem(title: "Needle one", url: "https://news.example/one", source: .weibo),
+                NewsItem(title: "Needle two", url: "https://news.example/two", source: .weibo),
+            ],
+            readingHistory: [],
+            archiveEntries: []
+        )
+
+        XCTAssertEqual(model.localSnapshot.primaryRows.count, 2)
+        XCTAssertEqual(model.localSnapshot.matchingCount, 2)
+        XCTAssertEqual(model.localResults.count, 2)
+
+        // A filter changes only the snapshot; the match set is untouched.
+        model.setReadFilter(.read)
+        XCTAssertTrue(model.localSnapshot.primaryRows.isEmpty)
+        XCTAssertEqual(model.localResults.count, 2)
+
+        model.setReadFilter(.unread)
+        XCTAssertEqual(model.localSnapshot.primaryRows.count, 2)
+        XCTAssertTrue(model.hasActiveFilters)
+
+        model.resetFilters()
+        XCTAssertFalse(model.hasActiveFilters)
+    }
 }
 
 private func historyEntry(title: String, url: String) -> ReaderHistoryEntry {

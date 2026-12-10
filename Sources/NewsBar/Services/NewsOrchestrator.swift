@@ -150,10 +150,27 @@ final class NewsOrchestrator {
         cacheClearDepth == 0 && token.isCurrent
     }
     private var isLoadingCachedState = false
+    /// The one disk-cache fold currently running. Startup preloading and a
+    /// later menu/dashboard open both await this task instead of returning
+    /// early, so the first frame waits for rows already being read rather than
+    /// painting blank and filling in later.
+    private var cachedLoadFlight: CachedLoadFlight?
+    private var cachedLoadFlightCounter = 0
+
+    private struct CachedLoadFlight {
+        let id: Int
+        let task: Task<Void, Never>
+    }
+
     /// Source set whose disk cache has already been folded into memory. Kept so
     /// opening the popover after the dashboard (or vice versa) does not re-read
     /// every cache entry and re-run interest ingestion on the first frame.
     private var loadedCacheSourceIDs: Set<String> = []
+    /// Bumped by every RSS batch that publishes rows or a deliberate empty
+    /// state. A cache fold records these at entry so it cannot replace a newer
+    /// refresh result — including an intentionally empty one — with the rows it
+    /// read from disk before that refresh committed.
+    private var rssFeedRevision: [String: Int] = [:]
     private var refreshWaiters: [RefreshWaiter] = []
     private var pendingManualRefresh = false
     var sharedSummaryLastHash: String?
@@ -313,37 +330,96 @@ final class NewsOrchestrator {
     }
 
     func loadCached(settings: AppSettings) async {
-        guard cacheClearDepth == 0 else { return }
-        let token = cacheWriteGeneration.capture()
-        let sourceIDs = Set(settings.activeSources.map(\.id))
-        guard loadedCacheSourceIDs != sourceIDs else { return }
-        guard !isLoadingCachedState else { return }
-        await loadCachedState(settings: settings, logTrigger: .popoverOpen, token: token)
-        guard isCurrentCacheWork(token) else { return }
-        await updateInterestCandidates(settings: settings, token: token)
-        guard isCurrentCacheWork(token) else { return }
-        loadedCacheSourceIDs = sourceIDs
+        await joinCachedLoad(settings: settings, logTrigger: .popoverOpen)
     }
 
     func preloadCached(settings: AppSettings) async {
-        guard cacheClearDepth == 0 else { return }
-        let token = cacheWriteGeneration.capture()
-        let sourceIDs = Set(settings.activeSources.map(\.id))
-        guard loadedCacheSourceIDs != sourceIDs else { return }
-        guard !isLoadingCachedState else { return }
-        await loadCachedState(settings: settings, logTrigger: nil, token: token)
+        await joinCachedLoad(settings: settings, logTrigger: nil)
+    }
+
+    /// Fold the disk cache for an immutable `activeSources` snapshot. A caller
+    /// that arrives while the startup preload (or another view) is mid-read
+    /// awaits that same fold instead of returning early with an empty first
+    /// frame.
+    ///
+    /// Main-actor reentrancy cannot start two folds: the flight is published
+    /// before the first suspension, so a later caller can only observe it, and
+    /// every path re-checks `loadedCacheSourceIDs` after awaiting. When a cache
+    /// clear invalidates the generation under the fold, nothing is recorded and
+    /// one retry runs with a fresh token. A caller with a different source set
+    /// waits for the running fold and then folds its own snapshot; another
+    /// set's fold is never treated as its own.
+    private func joinCachedLoad(
+        settings: AppSettings, logTrigger: RefreshLog.Trigger?
+    ) async {
+        // First pass joins whatever is running; the second covers a fold that a
+        // concurrent cache clear invalidated (or a source-set change made
+        // incomplete) before it could commit.
+        for _ in 0..<2 {
+            let sources = settings.activeSources
+            let sourceIDs = Set(sources.map(\.id))
+            guard cacheClearDepth == 0 else { return }
+            guard loadedCacheSourceIDs != sourceIDs else { return }
+            if let flight = cachedLoadFlight {
+                await flight.task.value
+                continue
+            }
+
+            cachedLoadFlightCounter += 1
+            let flightID = cachedLoadFlightCounter
+            let token = cacheWriteGeneration.capture()
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.performCachedLoad(
+                    settings: settings,
+                    sources: sources,
+                    sourceIDs: sourceIDs,
+                    logTrigger: logTrigger,
+                    token: token,
+                    flightID: flightID
+                )
+            }
+            cachedLoadFlight = CachedLoadFlight(id: flightID, task: task)
+            await task.value
+        }
+    }
+
+    private func performCachedLoad(
+        settings: AppSettings,
+        sources: [NewsSource],
+        sourceIDs: Set<String>,
+        logTrigger: RefreshLog.Trigger?,
+        token: CacheWriteToken,
+        flightID: Int
+    ) async {
+        defer {
+            if cachedLoadFlight?.id == flightID {
+                cachedLoadFlight = nil
+            }
+        }
         guard isCurrentCacheWork(token) else { return }
+        let committed = await loadCachedState(
+            settings: settings, sources: sources, logTrigger: logTrigger, token: token
+        )
+        guard committed, isCurrentCacheWork(token) else { return }
         await updateInterestCandidates(settings: settings, token: token)
         guard isCurrentCacheWork(token) else { return }
+        // The fold published only for the snapshot it started with, so a
+        // settings change during the interest pass still leaves the current set
+        // unfolded; the next open folds it.
+        guard Set(settings.activeSources.map(\.id)) == sourceIDs else { return }
         loadedCacheSourceIDs = sourceIDs
     }
 
     private func loadCachedState(
-        settings: AppSettings, logTrigger: RefreshLog.Trigger?, token: CacheWriteToken
-    ) async {
+        settings: AppSettings,
+        sources: [NewsSource],
+        logTrigger: RefreshLog.Trigger?,
+        token: CacheWriteToken
+    ) async -> Bool {
         await InterestController.shared.prepare()
-        guard isCurrentCacheWork(token) else { return }
-        guard !isLoadingCachedState else { return }
+        guard isCurrentCacheWork(token) else { return false }
+        guard !isLoadingCachedState else { return false }
         isLoadingCachedState = true
         defer { isLoadingCachedState = false }
 
@@ -356,11 +432,21 @@ final class NewsOrchestrator {
         var videoItems = bilibiliItems
         var feeds = rssItemsMap
         var states = sourceStates
+        // Entry snapshot: a refresh may commit newer rows or states while one
+        // of the reads below is suspended. Comparing against these — plus the
+        // RSS revision below — keeps this fold from overwriting data it did not
+        // read, including a deliberate empty refresh result.
+        let hotAtEntry = weiboItems
+        let videoAtEntry = bilibiliItems
+        let feedsAtEntry = rssItemsMap
+        let statesAtEntry = sourceStates
+        let rssRevisionsAtEntry = rssFeedRevision
+        let snapshotSourceIDs = Set(sources.map(\.id))
 
         // 内存优先: 若已有数据则不覆盖 (避免 stale 缓存清空自动刷新填入的新数据)
         if hotItems.isEmpty {
             let cached = await cacheManager.load(for: .weibo)
-            guard isCurrentCacheWork(token) else { return }
+            guard isCurrentCacheWork(token) else { return false }
             if let cached {
                 hotItems = cached.items
                 let validatedAt = cached.lastValidatedAt ?? cached.timestamp
@@ -385,7 +471,7 @@ final class NewsOrchestrator {
         }
         if videoItems.isEmpty {
             let cached = await cacheManager.load(for: .bilibili)
-            guard isCurrentCacheWork(token) else { return }
+            guard isCurrentCacheWork(token) else { return false }
             if let cached {
                 videoItems = cached.items
                 let validatedAt = cached.lastValidatedAt ?? cached.timestamp
@@ -409,12 +495,15 @@ final class NewsOrchestrator {
             sourceResults[NewsSource.bilibili.displayName] = "skipped/\(videoItems.count)"
         }
 
-        for source in settings.activeSources where !source.isBuiltIn {
+        for source in sources where !source.isBuiltIn {
             if feeds[source.id, default: []].isEmpty {
                 let entry = await cacheManager.load(for: source)
-                guard isCurrentCacheWork(token) else { return }
+                guard isCurrentCacheWork(token) else { return false }
                 if let entry {
-                    lastSourceRefresh[source.id] = entry.lastValidatedAt ?? entry.timestamp
+                    lastSourceRefresh[source.id] = max(
+                        lastSourceRefresh[source.id] ?? .distantPast,
+                        entry.lastValidatedAt ?? entry.timestamp
+                    )
                     if entry.isExpired {
                         states[source.id] = .idle
                         sourceResults[source.displayName] = "cacheExpired"
@@ -442,14 +531,55 @@ final class NewsOrchestrator {
             }
         }
 
-        if hotItems != weiboItems { weiboItems = hotItems }
-        if weiboDetectionItems.isEmpty { weiboDetectionItems = hotItems }
-        if videoItems != bilibiliItems { bilibiliItems = videoItems }
-        if feeds != rssItemsMap { rssItemsMap = feeds }
-        if states != sourceStates { sourceStates = states }
+        // The reads above followed one immutable snapshot. If the user changed
+        // the source set while they were suspended, nothing here is current for
+        // either set: publish no rows, no state and no log entry, and report
+        // the fold as not committed so the caller retries with a fresh snapshot.
+        guard Set(settings.activeSources.map(\.id)) == snapshotSourceIDs else {
+            return false
+        }
+
+        // Commit only what this fold actually filled, and only while the
+        // property is still at its entry value: a refresh that finished during
+        // a suspended read owns its newer rows and states. RSS rows and states
+        // also require an unchanged batch revision, which is the only signal
+        // that separates "untouched" from "refreshed to an intentional empty".
+        if weiboItems == hotAtEntry {
+            if hotItems != hotAtEntry {
+                weiboItems = hotItems
+            }
+            if weiboDetectionItems.isEmpty, !hotItems.isEmpty {
+                weiboDetectionItems = hotItems
+            }
+        }
+        if videoItems != videoAtEntry, bilibiliItems == videoAtEntry {
+            bilibiliItems = videoItems
+        }
+        if feeds != feedsAtEntry {
+            var merged = rssItemsMap
+            for (id, items) in feeds where items != feedsAtEntry[id, default: []] {
+                let revisionUnchanged = rssFeedRevision[id, default: 0]
+                    == rssRevisionsAtEntry[id, default: 0]
+                if revisionUnchanged, merged[id, default: []].isEmpty, !items.isEmpty {
+                    merged[id] = items
+                }
+            }
+            if merged != rssItemsMap { rssItemsMap = merged }
+        }
+        if states != statesAtEntry {
+            var merged = sourceStates
+            for (id, state) in states where state != statesAtEntry[id] {
+                let revisionUnchanged = rssFeedRevision[id, default: 0]
+                    == rssRevisionsAtEntry[id, default: 0]
+                if revisionUnchanged, merged[id] == statesAtEntry[id] {
+                    merged[id] = state
+                }
+            }
+            if merged != sourceStates { sourceStates = merged }
+        }
 
         await restoreCachedSummaryIfPossible(settings: settings, token: token)
-        guard isCurrentCacheWork(token) else { return }
+        guard isCurrentCacheWork(token) else { return false }
 
         if let logTrigger {
             await RefreshLog.shared.record(
@@ -459,6 +589,7 @@ final class NewsOrchestrator {
                 aiAfter: logStateLabel(aiSummaryState)
             )
         }
+        return true
     }
 
     func refreshIfNeeded(settings: AppSettings, trigger: RefreshLog.Trigger = .startup) async {
@@ -950,6 +1081,9 @@ final class NewsOrchestrator {
                 feeds[outcome.source.id] = items
             }
             states[outcome.source.id] = outcome.state
+            // Any refresh result — including a deliberate empty from an
+            // expired cache — supersedes what a concurrent cache fold read.
+            rssFeedRevision[outcome.source.id, default: 0] += 1
         }
         if feeds != rssItemsMap { rssItemsMap = feeds }
         if states != sourceStates { sourceStates = states }
@@ -2581,7 +2715,7 @@ final class NewsOrchestrator {
                 notifiedBurstTopics = saved.notifiedBursts
                 notifiedKeywordPairs = saved.notifiedKeywords
                 legacyBurstArtifacts = [:]
-                let clearResult = await clearResearchHistory()
+                let clearResult = await clearResearchHistory(explicit: false)
                 if !clearResult.isComplete {
                     // The intent file is still there; keep automation paused
                     // so nothing can import artifacts back while it is pending.
@@ -2674,7 +2808,7 @@ final class NewsOrchestrator {
     /// artifacts are cleared, each stage recorded. The intent is removed only
     /// after the result is verified, so a crash resumes instead of re-importing.
     @discardableResult
-    func clearResearchHistory() async -> ResearchClearResult {
+    func clearResearchHistory(explicit: Bool = true) async -> ResearchClearResult {
         let existingIntent: ResearchClearIntent?
         switch researchClearIntentStore.load() {
         case .pending(let intent):
@@ -2685,19 +2819,78 @@ final class NewsOrchestrator {
         case .none:
             existingIntent = nil
         }
-        return await performClearResearchHistory(existing: existingIntent)
+        return await performClearResearchHistory(existing: existingIntent, explicit: explicit)
     }
 
     private func performClearResearchHistory(
-        existing: ResearchClearIntent?
+        existing: ResearchClearIntent?,
+        explicit: Bool
     ) async -> ResearchClearResult {
         guard !isClearingResearchHistory else {
             return ResearchClearResult(error: "clear already running")
         }
         isClearingResearchHistory = true
-        researchClearGeneration += 1
-        let generation = researchClearGeneration
         defer { isClearingResearchHistory = false }
+
+        // Fail closed before the clearer writes an intent or deletes a cache /
+        // record when the workspace index is read-only or from a newer build.
+        let readiness = await WorkspaceSubjectStore.shared.historyClearReadiness()
+        let durableFloor: Int
+        switch readiness {
+        case let .ready(generation):
+            durableFloor = generation
+        case .readOnly, .unsupported:
+            isResearchClearBlocked = true
+            return ResearchClearResult(error: "clear-workspace-unavailable")
+        }
+
+        // A genuine replay keeps its operation identity and generation. An
+        // older durable intent was already superseded by the workspace floor:
+        // never reclassify it as a new clear. Retire it without touching
+        // history; only a freshly explicit request may start a new operation.
+        let decision = ResearchClearIntent.decision(
+            existing: existing,
+            durableGeneration: durableFloor
+        )
+        let generation: Int
+        let replay: ResearchClearIntent?
+        switch decision {
+        case .replay(let intent):
+            generation = intent.generation
+            replay = intent
+        case .new:
+            generation = max(researchClearGeneration, durableFloor) + 1
+            replay = nil
+        case .stale(_):
+            let archived: URL?
+            do {
+                archived = try researchClearIntentStore.archiveStale()
+            } catch {
+                archived = nil
+            }
+            if explicit {
+                // The user just asked again: start above the durable floor. If
+                // archiving failed, the clearer replaces the stale file before
+                // deleting anything, so history is still untouched until then.
+                generation = max(researchClearGeneration, durableFloor) + 1
+                replay = nil
+            } else {
+                guard archived != nil else {
+                    // A concurrent actor may already have retired the file. If
+                    // it is genuinely still pending, fail closed and retry on
+                    // the next launch instead of starting a destructive clear.
+                    if case .none = researchClearIntentStore.load() {
+                        isResearchClearBlocked = false
+                        return ResearchClearResult(isComplete: true)
+                    }
+                    isResearchClearBlocked = true
+                    return ResearchClearResult(error: "clear-intent-stale")
+                }
+                isResearchClearBlocked = false
+                return ResearchClearResult(isComplete: true)
+            }
+        }
+        researchClearGeneration = max(researchClearGeneration, generation)
 
         // Once the user has asked to clear history, no later persistence pass
         // may write the in-memory artifacts back, even if a stage fails.
@@ -2727,18 +2920,25 @@ final class NewsOrchestrator {
             verifyArtifactsCleared: {
                 interest.state.research.artifacts.isEmpty
             },
+            withdrawResearchNotifications: {
+                await NotificationService.withdrawPendingResearchNotifications(clearingHistory: true)
+            },
             clearWorkspace: {
                 do {
-                    _ = try await WorkspaceSubjectStore.shared.applyHistoryClear(now: Date())
-                    return true
+                    return try await WorkspaceSubjectStore.shared.applyHistoryClear(now: Date())
                 } catch {
-                    return false
+                    return .incomplete
                 }
             }
         )
 
-        let result = await clearer.run(existing: existing, generation: generation)
-        guard result.isComplete else { return result }
+        let result = await clearer.run(existing: replay, generation: generation)
+        guard result.isComplete else {
+            // Keep automation paused while the intent is pending; the same
+            // intent makes the next launch (or a user retry) resume the clear.
+            isResearchClearBlocked = true
+            return result
+        }
 
         isResearchClearBlocked = false
         researchSummary = .zero
@@ -2830,6 +3030,7 @@ final class NewsOrchestrator {
         rssLastChangedAt = [:]
         rssFailureCounts = [:]
         loadedCacheSourceIDs = []
+        rssFeedRevision = [:]
         pendingManualRefresh = false
         batchProgress = .zero
         manualRefreshWarning = nil

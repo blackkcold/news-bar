@@ -383,7 +383,7 @@ actor ResearchStore: ResearchPersisting {
             record.run.lastError = "App 退出中断"
             if record.run.finishedAt == nil { record.run.finishedAt = now() }
             do {
-                try writeRecord(record)
+                try writeRecord(record, durable: true)
                 entries[id] = ResearchIndexEntry(record: record)
                 result.interruptedIDs.append(id)
             } catch {
@@ -536,13 +536,16 @@ actor ResearchStore: ResearchPersisting {
         writeIndexBestEffort()
     }
 
+    /// Authoritative save for a record that is final or about to be shown.
+    /// The file and its directory entry are fsynced: a crash right after a run
+    /// finishes must not lose the report the user is told is stored.
     func save(_ record: ResearchRecord) async throws {
         if !didBootstrap { _ = await bootstrap() }
         guard isSafeID(record.id) else { throw ResearchStoreError.invalidRecordID }
         guard !isReadOnly(record.id) else { throw ResearchStoreError.readOnlyRecord }
         guard !deletedIDs.contains(record.id) else { return }
         try ensureDirectoriesThrowing()
-        try writeRecord(record)
+        try writeRecord(record, durable: true)
         entries[record.id] = ResearchIndexEntry(record: record)
         pending.removeValue(forKey: record.id)
         lastProgressWrite[record.id] = now()
@@ -551,6 +554,10 @@ actor ResearchStore: ResearchPersisting {
 
     /// Writes record files first and refreshes the derived index once. Used by
     /// the legacy import so 500 records do not produce 500 index rewrites.
+    ///
+    /// The import marker is written only after every record, so a crash in the
+    /// middle simply re-runs the idempotent import. Skipping the per-record
+    /// fsync keeps that one-time migration from stalling launch.
     func saveAll(_ records: [ResearchRecord]) async throws {
         guard !records.isEmpty else { return }
         if !didBootstrap { _ = await bootstrap() }
@@ -563,7 +570,7 @@ actor ResearchStore: ResearchPersisting {
         try ensureDirectoriesThrowing()
         for record in records {
             guard !deletedIDs.contains(record.id) else { continue }
-            try writeRecord(record)
+            try writeRecord(record, durable: false)
             entries[record.id] = ResearchIndexEntry(record: record)
             pending.removeValue(forKey: record.id)
             lastProgressWrite[record.id] = now()
@@ -589,10 +596,13 @@ actor ResearchStore: ResearchPersisting {
         if current.timeIntervalSince(last) >= 1 {
             pending.removeValue(forKey: record.id)
             do {
-                // Progress rewrites only the record file. The derived index is
-                // refreshed at most every 10 seconds, so a long run no longer
-                // re-encodes every entry once per tick.
-                try writeRecord(record)
+                // Progress rewrites only the record file and skips fsync: a
+                // run emits one per second, and a crash only loses the last
+                // partial tick. The terminal update goes through `save`, which
+                // is durable. The derived index is refreshed at most every 10
+                // seconds, so a long run no longer re-encodes every entry once
+                // per tick.
+                try writeRecord(record, durable: false)
                 entries[record.id] = ResearchIndexEntry(record: record)
                 lastProgressWrite[record.id] = current
                 writeIndexThrottled()
@@ -780,8 +790,33 @@ actor ResearchStore: ResearchPersisting {
         recordFileURLs().values.reduce(Int64(0)) { $0 + fileSize($1) }
     }
 
+    /// Bytes of the rebuildable link/version layer (archived report versions,
+    /// analysis state, local search index). It is not a cache the user can
+    /// clear from the temp-cache action, so the settings footprint includes it
+    /// rather than hiding it.
+    func workspaceBytes() -> Int64 {
+        directoryBytes(directoryURL.appendingPathComponent("workspace", isDirectory: true))
+    }
+
+    /// What "研究记录" occupies: the authoritative records plus their workspace
+    /// layer. Temp cache is reported separately.
     func storageFootprint() async -> Int64 {
-        storageBytes()
+        storageBytes() + workspaceBytes()
+    }
+
+    private func directoryBytes(_ directory: URL) -> Int64 {
+        guard let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values?.isRegularFile == true else { continue }
+            total += Int64(values?.fileSize ?? 0)
+        }
+        return total
     }
 
     // MARK: - Index
@@ -927,9 +962,9 @@ actor ResearchStore: ResearchPersisting {
         recordsURL.appendingPathComponent("\(id).json")
     }
 
-    private func writeRecord(_ record: ResearchRecord) throws {
+    private func writeRecord(_ record: ResearchRecord, durable: Bool) throws {
         let data = try JSONEncoder().encode(record)
-        try PrivateFile.write(data, to: recordURL(for: record.id), durable: false)
+        try PrivateFile.write(data, to: recordURL(for: record.id), durable: durable)
     }
 
     private func decodeRecord(id: String) -> ResearchRecord? {
@@ -1100,12 +1135,19 @@ actor ResearchStore: ResearchPersisting {
     private func loadMeta() {
         guard !metaLoaded else { return }
         metaLoaded = true
-        guard fileManager.fileExists(atPath: metaURL.path) else {
+        _ = PrivateFile.tightenExistingFile(metaURL)
+        // `fileExists` is not authority here: it also returns false for a
+        // permission error, which would make the store believe it has a
+        // writable first-launch metadata file. Only a real missing file is
+        // normal; every other read failure is reported as unavailable.
+        let data: Data
+        do {
+            data = try Data(contentsOf: metaURL)
+        } catch let error as CocoaError
+            where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
             metaAvailabilityState = .available
             return
-        }
-        _ = PrivateFile.tightenExistingFile(metaURL)
-        guard let data = try? Data(contentsOf: metaURL) else {
+        } catch {
             metaAvailabilityState = .ioUnavailable
             return
         }

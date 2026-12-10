@@ -93,7 +93,9 @@ final class ResearchClearFlowTests: XCTestCase {
     private func clearer(
         store: ClearFlowStore,
         artifactsClear: Bool = true,
-        cancel: @escaping () -> Void = {}
+        cancel: @escaping () -> Void = {},
+        withdrawNotifications: Bool = true,
+        workspace: WorkspaceHistoryClearOutcome = .alreadyEmpty
     ) -> ResearchHistoryClearer {
         ResearchHistoryClearer(
             store: store,
@@ -101,7 +103,9 @@ final class ResearchClearFlowTests: XCTestCase {
             intentStore: intentStore,
             cancelResearch: cancel,
             clearArtifacts: { artifactsClear },
-            verifyArtifactsCleared: { artifactsClear }
+            verifyArtifactsCleared: { artifactsClear },
+            withdrawResearchNotifications: { withdrawNotifications },
+            clearWorkspace: { workspace }
         )
     }
 
@@ -281,10 +285,130 @@ final class ResearchClearFlowTests: XCTestCase {
         }
     }
 
+    func testUnknownStageIsNotGuessed() throws {
+        try Data(#"{"version":1,"operationID":"x","generation":1,"stage":"futureStage","createdAt":0,"updatedAt":0}"#.utf8)
+            .write(to: intentStore.url)
+        if case .unsupportedVersion = intentStore.load() {} else {
+            XCTFail("an unknown stage must not be replayed destructively")
+        }
+    }
+
     func testIntentFileIsOwnerOnly() throws {
         try intentStore.save(ResearchClearIntent.make(generation: 1, at: Date()))
         let mode = try FileManager.default
             .attributesOfItem(atPath: intentStore.url.path)[.posixPermissions] as? NSNumber
         XCTAssertEqual(mode?.intValue, 0o600)
+    }
+
+    func testReplayPreservesOperationIdentityAndGeneration() async throws {
+        let store = ClearFlowStore(records: [researchTestRecord(title: "历史")])
+        _ = await clearer(store: store, artifactsClear: false)
+            .run(existing: nil, generation: 4)
+        guard case .pending(let first) = intentStore.load() else {
+            return XCTFail("expected a pending intent")
+        }
+
+        // A later caller generation must not rewrite the operation that is
+        // already durably in progress.
+        let retry = await clearer(store: store, artifactsClear: false)
+            .run(existing: first, generation: 99)
+        XCTAssertFalse(retry.isComplete)
+        guard case .pending(let second) = intentStore.load() else {
+            return XCTFail("the intent must survive a failed retry")
+        }
+        XCTAssertEqual(second.operationID, first.operationID)
+        XCTAssertEqual(second.generation, 4)
+    }
+
+    func testNotificationWithdrawalFailureKeepsEverythingAndIntent() async throws {
+        let store = ClearFlowStore(records: [researchTestRecord(title: "历史")])
+
+        let result = await clearer(store: store, withdrawNotifications: false)
+            .run(existing: nil, generation: 8)
+
+        XCTAssertFalse(result.isComplete)
+        XCTAssertNotNil(result.error)
+        let remaining = await store.count()
+        XCTAssertEqual(remaining, 1, "nothing may be deleted before withdrawal succeeds")
+        switch intentStore.load() {
+        case .pending(let intent):
+            XCTAssertEqual(intent.stage, .prepared)
+        default:
+            XCTFail("the intent must stay pending for a visible retry")
+        }
+    }
+
+    func testWorkspaceBlockedIsNotReportedAsSuccess() async throws {
+        let store = ClearFlowStore(records: [researchTestRecord(title: "历史")])
+
+        let result = await clearer(store: store, workspace: .blocked)
+            .run(existing: nil, generation: 9)
+
+        XCTAssertFalse(result.isComplete)
+        XCTAssertNotNil(result.error)
+        switch intentStore.load() {
+        case .pending(let intent):
+            XCTAssertEqual(intent.stage, .recordsDeleted)
+        default:
+            XCTFail("a blocked workspace clear must keep the intent")
+        }
+    }
+
+    func testWorkspaceIncompleteIsNotReportedAsSuccess() async throws {
+        let store = ClearFlowStore(records: [])
+
+        let result = await clearer(store: store, workspace: .incomplete)
+            .run(existing: nil, generation: 10)
+
+        XCTAssertFalse(result.isComplete)
+        XCTAssertNotNil(result.error)
+    }
+
+    func testGenerationDecisionNeverReplaysAnOlderDurableIntent() {
+        let date = Date(timeIntervalSince1970: 1_000_000)
+        let older = ResearchClearIntent.make(operationID: "older", generation: 2, at: date)
+        let same = ResearchClearIntent.make(operationID: "same", generation: 5, at: date)
+        let newer = ResearchClearIntent.make(operationID: "newer", generation: 6, at: date)
+        let damaged = ResearchClearIntent.make(operationID: "damaged", generation: 0, at: date)
+
+        XCTAssertEqual(
+            ResearchClearIntent.decision(existing: older, durableGeneration: 5),
+            .stale(older)
+        )
+        XCTAssertEqual(
+            ResearchClearIntent.decision(existing: same, durableGeneration: 5),
+            .replay(same)
+        )
+        XCTAssertEqual(
+            ResearchClearIntent.decision(existing: newer, durableGeneration: 5),
+            .replay(newer)
+        )
+        XCTAssertEqual(
+            ResearchClearIntent.decision(existing: damaged, durableGeneration: 5),
+            .new
+        )
+        XCTAssertEqual(
+            ResearchClearIntent.decision(existing: nil, durableGeneration: 5),
+            .new
+        )
+    }
+
+    func testStaleIntentArchiveRetiresWithoutDeletingIt() throws {
+        try intentStore.save(ResearchClearIntent.make(
+            operationID: "stale",
+            generation: 2,
+            at: Date(timeIntervalSince1970: 1_000_000)
+        ))
+
+        let archived = try intentStore.archiveStale()
+
+        XCTAssertNotNil(archived)
+        if case .none = intentStore.load() {} else {
+            XCTFail("the active path must be retired")
+        }
+        let archivedData = try Data(contentsOf: XCTUnwrap(archived))
+        let decoded = try JSONDecoder().decode(ResearchClearIntent.self, from: archivedData)
+        XCTAssertEqual(decoded.operationID, "stale")
+        XCTAssertEqual(decoded.generation, 2)
     }
 }

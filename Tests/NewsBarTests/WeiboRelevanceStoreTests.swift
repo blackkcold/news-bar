@@ -40,7 +40,7 @@ final class WeiboRelevanceStoreTests: XCTestCase {
         )
         try await store.savePosts(uid: "1", posts: [post], now: now)
 
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         let decoded = try XCTUnwrap(loaded.postsByUID["1"]?.first)
         XCTAssertEqual(decoded.relevance, post.relevance)
     }
@@ -56,7 +56,7 @@ final class WeiboRelevanceStoreTests: XCTestCase {
         )
         try await store.savePosts(uid: "1", posts: [post], now: now)
 
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         XCTAssertTrue(loaded.issues.isEmpty)
         XCTAssertNil(loaded.postsByUID["1"]?.first?.relevance)
     }
@@ -74,7 +74,7 @@ final class WeiboRelevanceStoreTests: XCTestCase {
         user.relevanceStats = stats
 
         try await store.save(users: [user], now: now)
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         let decoded = try XCTUnwrap(loaded.users.first)
         XCTAssertEqual(decoded.relevanceMode, .strict)
         XCTAssertEqual(decoded.relevanceStats, stats)
@@ -98,7 +98,7 @@ final class WeiboRelevanceStoreTests: XCTestCase {
         }
         try JSONSerialization.data(withJSONObject: object).write(to: monitorURL)
 
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         XCTAssertTrue(loaded.issues.isEmpty, "\(loaded.issues)")
         XCTAssertEqual(loaded.users.first?.uid, "1")
         XCTAssertNil(loaded.users.first?.relevanceMode)

@@ -9,6 +9,7 @@ struct ResearchDataSection: View {
 
     @State private var recordsBytes: Int64 = 0
     @State private var cacheBytes: Int64 = 0
+    @State private var quotaLedgerState: SearchQuotaLedgerState = .missing
     @State private var pendingLimit: PendingLimit?
     @State private var showsClearHistory = false
     @State private var showsClearCache = false
@@ -38,10 +39,36 @@ struct ResearchDataSection: View {
     var body: some View {
         Group {
             Section {
-                storageRow("research.data.records", bytes: recordsBytes)
-                storageRow("research.data.cache", bytes: cacheBytes)
+                storageRow(recordsStorageLabel, bytes: recordsBytes)
+                storageRow("research.data.cache".localized, bytes: cacheBytes)
             } header: {
                 Text("research.data.storage".localized)
+            } footer: {
+                Text(
+                    localized(
+                        "「研究记录」包含报告版本、分析状态与本地搜索索引；临时缓存单独计算。",
+                        "Research records include archived versions, analysis state and the local search index; temp cache is counted separately."
+                    )
+                )
+            }
+
+            if let diagnostic = quotaLedgerDiagnostic {
+                Section {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(diagnostic.title)
+                                .font(.system(size: 11, weight: .medium))
+                            Text(diagnostic.detail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text(localized("自动检索配额", "Automatic research quota"))
+                }
             }
 
             Section {
@@ -323,11 +350,72 @@ struct ResearchDataSection: View {
     private func refreshStorage() async {
         let records = await ResearchStore.shared.storageFootprint()
         let cache = await ResearchCacheStore.shared.totalBytes()
+        quotaLedgerState = await SearchQuotaStore.shared.ledgerAvailability()
         recordsBytes = records
         cacheBytes = cache
     }
 
     // MARK: - Helpers
+
+    /// The storage row now covers the workbench layer too (archived report
+    /// versions, analysis state, local search index), so the label says so
+    /// instead of implying only `records/` is counted.
+    private var recordsStorageLabel: String {
+        localized("研究记录、报告版本与工作台数据", "Research records, report versions & workbench data")
+    }
+
+    /// Inline bilingual copy for this narrow diagnostic. Shared localization
+    /// files are owned elsewhere; the repo already uses inline `zh/en` strings
+    /// in views for one-off text.
+    private func localized(_ chinese: String, _ english: String) -> String {
+        settings.appLanguage == .en ? english : chinese
+    }
+
+    private struct QuotaLedgerDiagnostic {
+        let title: String
+        let detail: String
+    }
+
+    /// A ledger that cannot be verified is **not** an exhausted allowance.
+    /// The copy says so explicitly and keeps manual search available.
+    private var quotaLedgerDiagnostic: QuotaLedgerDiagnostic? {
+        switch quotaLedgerState {
+        case .missing, .available:
+            return nil
+        case .corrupt:
+            return QuotaLedgerDiagnostic(
+                title: localized("本地配额账本已损坏", "Local quota ledger is damaged"),
+                detail: localized(
+                    "自动检索已暂停以避免超额花费——这不是额度用尽。手动检索仍可使用；修复或移除损坏的账本文件后重启应用即可恢复。",
+                    "Automatic research is paused to avoid overspending — this is not an exhausted allowance. Manual searches still work; repair or remove the damaged ledger file and relaunch to recover."
+                )
+            )
+        case .ioUnavailable:
+            return QuotaLedgerDiagnostic(
+                title: localized("本地配额账本暂时无法读取", "Local quota ledger cannot be read"),
+                detail: localized(
+                    "自动检索已暂停（不是额度用尽）；手动检索仍可使用。请检查磁盘权限或剩余空间，修复后重试；必要时重启应用。",
+                    "Automatic research is paused (this is not an exhausted allowance); manual searches still work. Check disk permissions or free space and retry — a relaunch may be needed."
+                )
+            )
+        case .persistenceFailed:
+            return QuotaLedgerDiagnostic(
+                title: localized("本地配额账本无法写入", "Local quota ledger cannot be written"),
+                detail: localized(
+                    "自动检索已暂停（不是额度用尽），以免重启后重复花费；计数保留在内存中，写入恢复后自动继续。手动检索仍可使用。",
+                    "Automatic research is paused (this is not an exhausted allowance) so a relaunch cannot replay unrecorded spending. Counters stay in memory and resume once writing recovers; manual searches still work."
+                )
+            )
+        case .unsupportedVersion:
+            return QuotaLedgerDiagnostic(
+                title: localized("配额账本来自更新版本", "Quota ledger comes from a newer version"),
+                detail: localized(
+                    "自动检索已暂停以免误判额度；手动检索仍可使用。请升级 NewsBar 后恢复。",
+                    "Automatic research is paused to avoid misreading the allowance; manual searches still work. Upgrade NewsBar to recover."
+                )
+            )
+        }
+    }
 
     private func storageRow(_ title: String, bytes: Int64) -> some View {
         HStack {

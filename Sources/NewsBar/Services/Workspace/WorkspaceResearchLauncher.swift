@@ -116,8 +116,11 @@ final class WorkspaceResearchLauncher {
         guard let subject = await store.subject(id: subjectID),
               let record = await resolveExistingRecord(for: subject),
               let report = record.report,
-              let generatedAt = report.generatedAt,
               record.status == .ready else { return nil }
+        // Same date fallback as `perform`; a legacy report without a
+        // generation stamp is still reusable inside the age cap, so the
+        // footer must not promise less than the start call does.
+        let generatedAt = report.generatedAt ?? record.updatedAt
         let event = await latestLinkedEvent(for: subject)
         let updates = await store.updates(subjectID: subject.id)
         let state = await store.reportState(recordID: record.id)
@@ -131,24 +134,87 @@ final class WorkspaceResearchLauncher {
             research: record,
             updates: updates
         )
-        let analysisDate = state?.recordedAt
-        let hasUnanalyzedUpdate = updates.contains { candidate in
+        let moment = now()
+        guard let reason = reuseReason(
+            record: record,
+            state: state,
+            event: event,
+            updates: updates,
+            signature: signature,
+            currentFingerprint: currentFingerprint,
+            now: moment
+        ) else { return nil }
+        return WorkspaceReusePreview(
+            recordID: record.id,
+            generatedAt: generatedAt,
+            age: moment.timeIntervalSince(generatedAt),
+            reason: reason
+        )
+    }
+
+    /// The one reuse gate shared by the footer preview and the real start.
+    ///
+    /// A linked record that predates the report-state layer has no stored
+    /// fingerprint. Requiring one would make every open of an old, perfectly
+    /// readable report schedule a fresh paid run. The legacy rule is therefore
+    /// kept: inside the age cap, with nothing arriving after the report was
+    /// generated, the existing report is what the user should see.
+    private func reuseReason(
+        record: ResearchRecord,
+        state: WorkspaceReportState?,
+        event: NewsEvent?,
+        updates: [WorkspaceUpdateCandidate],
+        signature: ResearchReuseSignature,
+        currentFingerprint: String,
+        now moment: Date
+    ) -> WorkspaceReuseReason? {
+        guard let report = record.report, record.status == .ready else { return nil }
+        let reportDate = report.generatedAt ?? record.updatedAt
+        let age = moment.timeIntervalSince(reportDate)
+        guard age <= Self.reuseAgeLimit(for: settings) else { return nil }
+        let reason: WorkspaceReuseReason = age < 24 * 3_600 ? .freshReport : .unchangedEvidence
+
+        if let state {
+            guard state.status == .analyzed,
+                  state.analyzedFingerprint == currentFingerprint,
+                  state.signature == signature,
+                  !hasUnanalyzedUpdate(updates, since: state.recordedAt) else { return nil }
+            return reason
+        }
+
+        guard !hasUnanalyzedUpdate(updates, since: reportDate),
+              !hasNewExternalEvidence(event, report: report, since: reportDate) else {
+            return nil
+        }
+        return reason
+    }
+
+    private func hasUnanalyzedUpdate(
+        _ updates: [WorkspaceUpdateCandidate],
+        since analysisDate: Date?
+    ) -> Bool {
+        updates.contains { candidate in
             guard let analysisDate else { return true }
             return candidate.discoveredAt > analysisDate
                 || (candidate.publishedAt ?? .distantPast) > analysisDate
         }
-        let age = now().timeIntervalSince(generatedAt)
-        guard state?.status == .analyzed,
-              state?.analyzedFingerprint == currentFingerprint,
-              state?.signature == signature,
-              !hasUnanalyzedUpdate,
-              age <= Self.reuseAgeLimit(for: settings) else { return nil }
-        return WorkspaceReusePreview(
-            recordID: record.id,
-            generatedAt: generatedAt,
-            age: age,
-            reason: age < 24 * 3_600 ? .freshReport : .unchangedEvidence
-        )
+    }
+
+    /// Evidence the report itself produced is self-derived and was already
+    /// analysed; only external items fetched or published after the report are
+    /// new work that justifies a rerun.
+    private func hasNewExternalEvidence(
+        _ event: NewsEvent?,
+        report: BurstResearch,
+        since reportDate: Date
+    ) -> Bool {
+        guard let event else { return false }
+        let reportURLs = Set(report.evidence.map(\.canonicalURL))
+        return event.evidence.contains { item in
+            guard item.inputKind != .research else { return false }
+            guard !reportURLs.contains(ContentIdentity.canonicalURL(item.url)) else { return false }
+            return max(item.fetchedAt, item.publishedAt ?? .distantPast) > reportDate
+        }
     }
 
     private func resolveExistingRecord(for subject: WorkspaceSubject) async -> ResearchRecord? {
@@ -192,31 +258,19 @@ final class WorkspaceResearchLauncher {
             research: record,
             updates: updates
         )
-        let analysisDate = state?.recordedAt
-        let hasUnanalyzedUpdate = updates.contains { candidate in
-            guard let analysisDate else { return true }
-            return candidate.discoveredAt > analysisDate
-                || (candidate.publishedAt ?? .distantPast) > analysisDate
-        }
-        let reportAge = record.report
-            .flatMap { $0.generatedAt }
-            .map { moment.timeIntervalSince($0) }
-            ?? moment.timeIntervalSince(record.updatedAt)
-        let maxReuseAge = Self.reuseAgeLimit(for: settings)
 
         if request.allowReuse,
            !request.forceRefresh,
-           record.report != nil,
-           record.status == .ready,
-           state?.status == .analyzed,
-           state?.analyzedFingerprint == currentFingerprint,
-           state?.signature == signature,
-           !hasUnanalyzedUpdate,
-           reportAge <= maxReuseAge {
-            return .reused(
-                recordID: record.id,
-                reason: reportAge < 24 * 3_600 ? .freshReport : .unchangedEvidence
-            )
+           let reason = reuseReason(
+               record: record,
+               state: state,
+               event: event,
+               updates: updates,
+               signature: signature,
+               currentFingerprint: currentFingerprint,
+               now: moment
+           ) {
+            return .reused(recordID: record.id, reason: reason)
         }
 
         // Lazy first version for a linked legacy record that predates the

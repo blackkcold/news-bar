@@ -27,6 +27,10 @@ struct AISearchPanel: View {
     var answerMaxHeight: CGFloat = 360
     var thinking: AIThinkingLevel = .providerDefault
     var thinkingOptions: [AIThinkingLevel] = []
+    /// The reader rail hides this control because thinking strength now lives
+    /// in Settings. Keeping the options still lets the footer explain the
+    /// level that actually ran.
+    var showsThinkingControl = true
     var onThinkingChange: (AIThinkingLevel) -> Void = { _ in }
 
     @FocusState private var questionFocused: Bool
@@ -125,7 +129,7 @@ struct AISearchPanel: View {
         HStack(spacing: 8) {
             scopePicker
                 .layoutPriority(1)
-            if !thinkingOptions.isEmpty {
+            if showsThinkingControl, !thinkingOptions.isEmpty {
                 AIThinkingPicker(
                     surface: .search,
                     language: language,

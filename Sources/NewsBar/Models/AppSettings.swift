@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import SwiftUI
 
 /// Identifies which summary context an operation targets.
 /// Top-level so both AppSettings and AISummaryService can use it.
@@ -397,14 +396,6 @@ final class AppSettings {
     /// `actual` always shows 100%, `large` shows 125%.
     var readerPageZoomMode: String {
         didSet { TestIsolation.defaults.set(readerPageZoomMode, forKey: "readerPageZoomMode") }
-    }
-    @ObservationIgnored var resolvedColorScheme: ColorScheme? {
-        if appTheme == .retroEditorial { return .light }
-        switch colorScheme {
-        case "light": return .light
-        case "dark": return .dark
-        default: return nil
-        }
     }
 
     var aiSummaryEnabled: Bool {

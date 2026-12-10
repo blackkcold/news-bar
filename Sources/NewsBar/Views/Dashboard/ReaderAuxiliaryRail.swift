@@ -1,8 +1,10 @@
 import SwiftUI
 
 /// One floating rail on the reader's trailing edge. Search and overview share
-/// the same 360pt column, so opening one never moves the article. The rail
-/// owns the only close control and the only Escape shortcut for both tabs.
+/// the same column; when the window is wide enough the reader reserves that
+/// column so the article keeps a full reading width, and a narrow window shows
+/// the same rail as a temporary panel. The rail owns the close control; the
+/// search tab owns its layered Escape.
 struct ReaderAuxiliaryRail: View {
     @Bindable var auxiliary: ReaderAuxiliaryModel
     @Bindable var searchModel: AISearchPanelModel
@@ -20,12 +22,17 @@ struct ReaderAuxiliaryRail: View {
     let onClose: () -> Void
     let onOpenCitation: (PageSummaryCitation) -> Void
     let onSwitchToReaderMode: () -> Void
+    /// The reader chooses a docked rail when the window is wide enough for the
+    /// article to keep a comfortable column. Narrow windows keep the same rail
+    /// as a clearly temporary trailing panel instead of permanently covering
+    /// the text.
+    var width: CGFloat = 360
+    var isDocked = false
 
     @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var overviewFocused: Bool
 
-    private static let railWidth: CGFloat = 360
     private static let headerHeight: CGFloat = 44
 
     private var english: Bool { language == .en }
@@ -52,17 +59,21 @@ struct ReaderAuxiliaryRail: View {
                 )
             }
         }
-        .frame(width: Self.railWidth)
+        .frame(width: width)
         .frame(maxHeight: .infinity)
         .floatingPanelSurface(
             RoundedRectangle(cornerRadius: 12, style: .continuous),
-            shadowRadius: 18,
-            shadowX: -6,
+            shadowRadius: isDocked ? 10 : 18,
+            shadowX: isDocked ? -3 : -6,
             shadowY: 0
         )
         .background(escapeButton)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.string("reader.auxiliary.label", language: language))
+        .accessibilityValue(L10n.string(
+            isDocked ? "reader.auxiliary.docked" : "reader.auxiliary.overlay",
+            language: language
+        ))
     }
 
     private var header: some View {
@@ -124,10 +135,13 @@ struct ReaderAuxiliaryRail: View {
                 return (.orange, english ? "No readable page text" : "没有可读页面正文")
             }
         case .overview:
-            if searchModel.state.isBusy {
+            if searchModel.state.isBusy || quickSearchModel.isSearching || quickSearchModel.webStartPending {
                 return (.accentColor, english ? "Search is running" : "搜索正在进行")
             }
             if case .failed = searchModel.state {
+                return (.orange, english ? "Search failed" : "搜索失败")
+            }
+            if quickSearchModel.webState == .failed {
                 return (.orange, english ? "Search failed" : "搜索失败")
             }
         case nil:
@@ -153,7 +167,8 @@ struct ReaderAuxiliaryRail: View {
             onOpenResult: onOpenResult,
             onOpenSource: onOpenSource,
             onConfigureAI: onConfigureAI,
-            onOpenWorkspaceResult: onOpenWorkspaceResult
+            onOpenWorkspaceResult: onOpenWorkspaceResult,
+            onCloseSurface: onClose
         )
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -229,22 +244,18 @@ struct ReaderAuxiliaryRail: View {
         )
     }
 
-    /// One Escape handler for the whole rail. The archive replay is a layer on
-    /// top of the search tab, so it unwinds first. Child panels must not add
-    /// their own Escape shortcut while embedded.
+    /// One Escape handler for the overview tab. The search tab owns its own
+    /// layered Escape (archive replay → AI → query → close) because it also
+    /// has to cooperate with the focused native search field.
     private var escapeButton: some View {
         Button("") {
-            if auxiliary.archiveReplay != nil {
-                auxiliary.archiveReplay = nil
-            } else {
-                onClose()
-            }
+            onClose()
         }
         .keyboardShortcut(.escape, modifiers: [])
         .buttonStyle(.plain)
         .frame(width: 0, height: 0)
         .opacity(0)
         .accessibilityHidden(true)
-        .disabled(!isActiveTab)
+        .disabled(!isActiveTab || auxiliary.tab == .search)
     }
 }

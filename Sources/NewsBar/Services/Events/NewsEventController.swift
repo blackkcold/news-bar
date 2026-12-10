@@ -40,6 +40,11 @@ final class NewsEventController: NewsEventControlling {
     @ObservationIgnored private let tracker: any NewsEventTracking
     @ObservationIgnored private var mutationInProgress = false
     @ObservationIgnored private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The last tracking hand-off this controller persisted successfully. A
+    /// tick that reproduces the same status and budget must not ask the store
+    /// again: the store would only re-read the snapshot to skip it.
+    @ObservationIgnored private var persistedTrackingHandOff:
+        (state: NewsEventTrackingState, budget: NewsEventBudgetSnapshot)?
 
     init(
         settings: AppSettings,
@@ -383,8 +388,7 @@ final class NewsEventController: NewsEventControlling {
             } else if trackingState != .capacityLimited {
                 budgetSnapshot.capacityReason = nil
             }
-            try await store.saveTrackingState(trackingState)
-            try await store.saveBudgetSnapshot(budgetSnapshot)
+            try await persistTrackingIfNeeded(status: trackingState, budget: budgetSnapshot)
             if case .failed = state {
                 // A notification persistence failure remains visible after the ingest pass.
             } else {
@@ -510,7 +514,8 @@ final class NewsEventController: NewsEventControlling {
 
     private func saveSharedCursorSerialized(_ cursor: NewsEventFeedCursor) async throws {
         try await store.saveFeedCursor(cursor)
-        if settings.newsEventMonitoringEnabled {
+        let trackingEnabled = settings.newsEventMonitoringEnabled
+        if trackingEnabled {
             var restored = try await store.events()
             for index in restored.indices where restored[index].lifecycle != .expired {
                 let previous = restored[index]
@@ -532,10 +537,15 @@ final class NewsEventController: NewsEventControlling {
                     ? .capacityLimited
                     : (restored.contains(where: { $0.lifecycle != .expired }) ? .tracking : .idle)
             }
-            try await store.saveTrackingState(trackingState)
         }
         budgetSnapshot = try await store.budgetSnapshot()
-        try await store.saveBudgetSnapshot(budgetSnapshot)
+        if trackingEnabled {
+            try await persistTrackingIfNeeded(status: trackingState, budget: budgetSnapshot)
+        } else {
+            // Monitoring off: an ordinary feed check leaves the event tracking
+            // state alone and only refreshes the budget.
+            try await store.saveBudgetSnapshot(budgetSnapshot)
+        }
     }
 
     /// Confirms a tracker HTTP 200 cursor only after the caller has durably ingested its evidence.
@@ -555,6 +565,23 @@ final class NewsEventController: NewsEventControlling {
                 return false
             }
         }
+    }
+
+    /// Hands tracking state and budget to the store as one write, and skips the
+    /// call entirely when the same pair was already persisted. The store has
+    /// its own equality guard; this one also avoids the snapshot re-read and
+    /// keeps the intent counters honest.
+    private func persistTrackingIfNeeded(
+        status: NewsEventTrackingState,
+        budget: NewsEventBudgetSnapshot
+    ) async throws {
+        if let last = persistedTrackingHandOff,
+           last.state == status,
+           last.budget == budget {
+            return
+        }
+        try await store.saveTracking(status: status, budget: budget)
+        persistedTrackingHandOff = (status, budget)
     }
 
     private func applyTrackingResult(_ result: NewsEventTrackingResult, now: Date) async {
@@ -593,7 +620,8 @@ final class NewsEventController: NewsEventControlling {
                 }
             }
 
-            restored = try await store.events()
+            // No re-read: `restored` already holds every upserted record, and
+            // reading the snapshot again only paid for a second full decode.
             events = Self.ordered(restored)
             if trackingState == .capacityLimited {
                 trackingState = .capacityLimited
@@ -605,8 +633,7 @@ final class NewsEventController: NewsEventControlling {
             let previousCapacityReason = try await store.budgetSnapshot().capacityReason
             budgetSnapshot = result.budgetSnapshot
             budgetSnapshot.capacityReason = budgetSnapshot.capacityReason ?? previousCapacityReason
-            try await store.saveTrackingState(trackingState)
-            try await store.saveBudgetSnapshot(budgetSnapshot)
+            try await persistTrackingIfNeeded(status: trackingState, budget: budgetSnapshot)
             if hadControllerFailure {
                 // Keep an ingest/notification persistence error visible.
             } else if result.state == .failed {
@@ -641,6 +668,9 @@ final class NewsEventController: NewsEventControlling {
         guard !Task.isCancelled else { return }
         if case .failed = state { return }
         guard settings.newsEventMonitoringEnabled else {
+            // Monitoring is off: no due work, no event writes. Only the shared
+            // budget display is refreshed, and the store skips the write when
+            // the persisted value already matches.
             do {
                 var snapshot = try await tracker.budgetSnapshot(now: now)
                 snapshot.capacityReason = budgetSnapshot.capacityReason
@@ -648,8 +678,7 @@ final class NewsEventController: NewsEventControlling {
                     do {
                         budgetSnapshot = snapshot
                         if trackingState != .capacityLimited { trackingState = .idle }
-                        try await store.saveBudgetSnapshot(snapshot)
-                        try await store.saveTrackingState(trackingState)
+                        try await persistTrackingIfNeeded(status: trackingState, budget: snapshot)
                     } catch {
                         trackingState = .failed
                         state = .failed(message: error.localizedDescription, hasCachedEvents: !events.isEmpty)
@@ -796,8 +825,7 @@ final class NewsEventController: NewsEventControlling {
             } else {
                 budgetSnapshot.capacityReason = nil
             }
-            try await store.saveTrackingState(trackingState)
-            try await store.saveBudgetSnapshot(budgetSnapshot)
+            try await persistTrackingIfNeeded(status: trackingState, budget: budgetSnapshot)
             events = Self.ordered(restored)
             state = .loaded(updatedAt: now, isStale: false)
         } catch {

@@ -73,9 +73,17 @@ actor NotificationDeliveryLedger {
         var summaryItems: [String: NotificationDigestResearchItem] = [:]
         var receipts: [NotificationDeliveryReceipt] = []
         var enhancedQuotaReservations: [String: EnhancedQuotaReservation] = [:]
+        /// Additive withdrawal tombstones. Older ledgers decode with defaults;
+        /// newer builds ignore these keys until they know how to use them.
+        var researchWithdrawnAt: Date?
+        var withdrawnSemanticIDs: [String] = []
+        var withdrawnRecordIDs: [String] = []
+        var researchWithdrawGeneration: Int = 0
 
         enum CodingKeys: String, CodingKey {
             case version, deliveries, summaryItems, receipts, enhancedQuotaReservations
+            case researchWithdrawnAt, withdrawnSemanticIDs, withdrawnRecordIDs
+            case researchWithdrawGeneration
         }
 
         init() {}
@@ -99,21 +107,53 @@ actor NotificationDeliveryLedger {
                 [String: EnhancedQuotaReservation].self,
                 forKey: .enhancedQuotaReservations
             ) ?? [:]
+            researchWithdrawnAt = try container.decodeIfPresent(
+                Date.self,
+                forKey: .researchWithdrawnAt
+            )
+            withdrawnSemanticIDs = try container.decodeIfPresent(
+                [String].self,
+                forKey: .withdrawnSemanticIDs
+            ) ?? []
+            withdrawnRecordIDs = try container.decodeIfPresent(
+                [String].self,
+                forKey: .withdrawnRecordIDs
+            ) ?? []
+            researchWithdrawGeneration = try container.decodeIfPresent(
+                Int.self,
+                forKey: .researchWithdrawGeneration
+            ) ?? 0
         }
     }
 
     private var snapshot = Snapshot()
     private var didLoad = false
     private var readOnly = false
+    private let fileURL: URL
 
-    private var fileURL: URL {
-        ResearchPaths.applicationSupportRoot
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? ResearchPaths.applicationSupportRoot
             .appendingPathComponent("Notifications", isDirectory: true)
             .appendingPathComponent("delivery-ledger-v1.json")
     }
 
     func enqueueSummary(_ item: NotificationDigestResearchItem) -> Bool {
         guard loadIfNeeded(), canRetry(item.id) else { return false }
+        // A report/notification produced before the last withdrawal must not
+        // re-enter the queue after the clear finished. Persist the tombstone so
+        // a later launch rejects the same late publication too.
+        if isWithdrawnResearch(item) {
+            var record = snapshot.deliveries[item.id]
+                ?? makeRecord(item, requestID: "", channel: .summaryQueue)
+            record.state = .suppressed
+            record.updatedAt = Date()
+            record.lastError = nil
+            snapshot.deliveries[item.id] = record
+            snapshot.summaryItems[item.id] = nil
+            snapshot.enhancedQuotaReservations[item.id] = nil
+            _ = persist()
+            return false
+        }
         if snapshot.deliveries[item.id] == nil {
             snapshot.deliveries[item.id] = makeRecord(item, requestID: "", channel: .summaryQueue)
         } else if var record = snapshot.deliveries[item.id] {
@@ -126,6 +166,138 @@ actor NotificationDeliveryLedger {
         }
         snapshot.summaryItems[item.id] = item
         return persist()
+    }
+
+    /// Withdraws every queued research-owned summary row while retaining
+    /// delivery records (de-duplication keys) for news/event-only rows and the
+    /// repeating daily schedule owned by `NotificationService`.
+    ///
+    /// The withdrawal timestamp is recorded even when the queue is empty so a
+    /// report created before this point cannot be published by a late enqueue
+    /// or a relaunch. `recordTombstones` additionally blocks any later payload
+    /// for the same local report, which is correct for a history clear but not
+    /// for a temporary channel toggle.
+    @discardableResult
+    func withdrawResearchSummaryItems(
+        at date: Date = Date(),
+        recordTombstones: Bool = false
+    ) -> Bool {
+        guard loadIfNeeded() else { return false }
+        var semanticIDs = Set(snapshot.withdrawnSemanticIDs)
+        var recordIDs = Set(snapshot.withdrawnRecordIDs)
+
+        let researchItems = snapshot.summaryItems.values.filter { Self.isResearchOwned($0) }
+        for item in researchItems {
+            semanticIDs.insert(item.id)
+            if recordTombstones, let recordID = item.recordID, !recordID.isEmpty {
+                recordIDs.insert(recordID)
+            }
+            var record = snapshot.deliveries[item.id]
+                ?? makeRecord(item, requestID: "", channel: .summaryQueue)
+            record.state = .suppressed
+            record.updatedAt = date
+            record.lastError = nil
+            snapshot.deliveries[item.id] = record
+            snapshot.summaryItems[item.id] = nil
+            snapshot.enhancedQuotaReservations[item.id] = nil
+        }
+
+        snapshot.withdrawnSemanticIDs = Self.capped(semanticIDs)
+        snapshot.withdrawnRecordIDs = Self.capped(recordIDs)
+
+        // A publication that began before the withdrawal but has not reached
+        // the system yet is still in `.submitting`. Tombstone it now so the
+        // post-add check in `NotificationService.submit` removes it.
+        let submitting = snapshot.deliveries.values.filter { record in
+            record.state == .submitting
+                && Self.isResearchOwned(kind: record.kind, recordID: record.recordID)
+        }
+        for record in submitting {
+            var next = record
+            next.state = .suppressed
+            next.updatedAt = date
+            next.lastError = nil
+            snapshot.deliveries[next.semanticID] = next
+            snapshot.summaryItems[next.semanticID] = nil
+            snapshot.enhancedQuotaReservations[next.semanticID] = nil
+            semanticIDs.insert(next.semanticID)
+            if recordTombstones, let recordID = next.recordID, !recordID.isEmpty {
+                recordIDs.insert(recordID)
+            }
+        }
+        snapshot.withdrawnSemanticIDs = Self.capped(semanticIDs)
+        snapshot.withdrawnRecordIDs = Self.capped(recordIDs)
+
+        if let current = snapshot.researchWithdrawnAt, current > date {
+            snapshot.researchWithdrawnAt = current
+        } else {
+            snapshot.researchWithdrawnAt = date
+        }
+        snapshot.researchWithdrawGeneration = max(0, snapshot.researchWithdrawGeneration) + 1
+        return persist()
+    }
+
+    /// Research-owned: a published report or a correction that points at a
+    /// local report. Event updates and event-only corrections stay deliverable.
+    static func isResearchOwned(_ item: NotificationDigestResearchItem) -> Bool {
+        isResearchOwned(kind: item.kind, recordID: item.recordID)
+    }
+
+    static func isResearchOwned(
+        kind: NotificationDigestResearchKind,
+        recordID: String?
+    ) -> Bool {
+        switch kind {
+        case .reportReady:
+            return true
+        case .correction:
+            return recordID != nil
+        case .eventUpdate:
+            return false
+        }
+    }
+
+    func deliveryState(semanticID: String) -> NotificationDeliveryState? {
+        guard loadIfNeeded() else { return nil }
+        return snapshot.deliveries[semanticID]?.state
+    }
+
+    /// True when any of these research payloads now belongs to a completed
+    /// withdrawal. `NotificationService` checks this again after the system
+    /// accepted the request but before confirming it, closing the window where
+    /// a publication started before the clear lands.
+    func shouldWithdraw(_ items: [NotificationDigestResearchItem]) -> Bool {
+        guard loadIfNeeded() else { return false }
+        return items.contains { isWithdrawnResearch($0) }
+    }
+
+    /// Filters a digest payload down to the items that must survive the most
+    /// recent withdrawal (event updates and event-only corrections).
+    func retainedResearchItems(
+        _ items: [NotificationDigestResearchItem]
+    ) -> [NotificationDigestResearchItem] {
+        guard loadIfNeeded() else { return items }
+        return items.filter { !isWithdrawnResearch($0) }
+    }
+
+    private func isWithdrawnResearch(_ item: NotificationDigestResearchItem) -> Bool {
+        guard Self.isResearchOwned(item) else { return false }
+        if snapshot.withdrawnSemanticIDs.contains(item.id) { return true }
+        if let recordID = item.recordID,
+           snapshot.withdrawnRecordIDs.contains(recordID) {
+            return true
+        }
+        // A late enqueue from before the clear is identified by its creation
+        // time even when it never reached the queue. New reports created after
+        // the boundary remain eligible.
+        if let boundary = snapshot.researchWithdrawnAt, item.createdAt <= boundary {
+            return true
+        }
+        return false
+    }
+
+    private static func capped(_ values: Set<String>, limit: Int = 1_000) -> [String] {
+        Array(values.sorted().suffix(limit))
     }
 
     func pendingSummaryItems() -> [NotificationDigestResearchItem] {
@@ -242,6 +414,29 @@ actor NotificationDeliveryLedger {
         record.updatedAt = Date()
         snapshot.deliveries[item.id] = record
         snapshot.summaryItems[item.id] = nil
+        snapshot.enhancedQuotaReservations[item.id] = nil
+        _ = persist()
+    }
+
+    /// Suppresses a research payload that belongs to a cleared history and
+    /// records durable tombstones so a late callback cannot republish the same
+    /// report after the intent is removed.
+    func suppressClearedItem(_ item: NotificationDigestResearchItem) {
+        guard loadIfNeeded() else { return }
+        var record = snapshot.deliveries[item.id] ?? makeRecord(item, requestID: "")
+        record.state = .suppressed
+        record.updatedAt = Date()
+        snapshot.deliveries[item.id] = record
+        snapshot.summaryItems[item.id] = nil
+        snapshot.enhancedQuotaReservations[item.id] = nil
+        snapshot.withdrawnSemanticIDs = Self.capped(
+            Set(snapshot.withdrawnSemanticIDs).union([item.id])
+        )
+        if let recordID = item.recordID, !recordID.isEmpty {
+            snapshot.withdrawnRecordIDs = Self.capped(
+                Set(snapshot.withdrawnRecordIDs).union([recordID])
+            )
+        }
         _ = persist()
     }
 
@@ -251,6 +446,7 @@ actor NotificationDeliveryLedger {
         record.updatedAt = Date()
         snapshot.deliveries[semanticID] = record
         snapshot.summaryItems[semanticID] = nil
+        snapshot.enhancedQuotaReservations[semanticID] = nil
         _ = persist()
     }
 

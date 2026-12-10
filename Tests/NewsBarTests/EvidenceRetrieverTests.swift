@@ -131,4 +131,82 @@ final class EvidenceRetrieverTests: XCTestCase {
         XCTAssertTrue(result.outcomes.isEmpty)
         XCTAssertFalse(result.searchUnavailable)
     }
+
+    // MARK: - Candidate ordering
+
+    /// The evidence score is now its own policy, but its ordering contract is
+    /// unchanged: a page that shares the topic is read before a better-tiered
+    /// page about something else. `bbc.com` grades above an unknown domain, so
+    /// tier alone would put the stranger first.
+    func testOnTopicPageSortsAheadOfABetterTieredStranger() async {
+        let topic = "央行取消贷款罚息利率上下限"
+        let stranger = SearchHit(
+            url: "https://www.bbc.com/news/story",
+            title: "英国央行预计加息",
+            snippet: "",
+            provider: .tavily,
+            providerRank: 1
+        )
+        let onTopic = SearchHit(
+            url: "https://example.org/a",
+            title: "央行取消贷款罚息上下限",
+            snippet: "",
+            provider: .tavily,
+            providerRank: 4
+        )
+
+        let result = await EvidenceRetriever.retrieve(
+            plan: plan([query(topic)]),
+            search: { _, _ in [stranger, onTopic] },
+            ticket: SearchAttemptTicket(limit: 6),
+            candidateCap: 5,
+            language: .zh
+        )
+
+        XCTAssertEqual(
+            result.candidates.map(\.hit.title),
+            [onTopic.title, stranger.title]
+        )
+    }
+
+    /// The per-domain cap is ordering, not filtering: the third page from one
+    /// publisher moves behind the other domain and nothing is dropped.
+    func testThirdPageFromOneDomainMovesBehindOtherDomains() async {
+        let topic = "央行取消贷款罚息利率上下限"
+        let crowded = (1...3).map { number in
+            SearchHit(
+                url: "https://example.org/story-\(number)",
+                title: topic,
+                snippet: "",
+                provider: .tavily,
+                providerRank: number
+            )
+        }
+        let other = SearchHit(
+            url: "https://another.example/story",
+            title: topic,
+            snippet: "",
+            provider: .tavily,
+            providerRank: 5
+        )
+
+        let result = await EvidenceRetriever.retrieve(
+            plan: plan([query(topic)]),
+            search: { _, _ in crowded + [other] },
+            ticket: SearchAttemptTicket(limit: 6),
+            candidateCap: 5,
+            language: .zh
+        )
+
+        XCTAssertEqual(result.candidates.count, 4, "the cap must not drop a page")
+        XCTAssertEqual(
+            result.candidates.map(\.hit.canonicalURL),
+            [
+                crowded[0].canonicalURL,
+                crowded[1].canonicalURL,
+                other.canonicalURL,
+                crowded[2].canonicalURL,
+            ]
+        )
+    }
 }

@@ -28,7 +28,7 @@ final class WeiboMonitorStoreTests: XCTestCase {
         try await store.save(users: [user], now: now)
         try await store.savePosts(uid: "42", posts: [WeiboMonitorTestSupport.post(uid: "42", createdAt: now)], now: now)
 
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         XCTAssertEqual(loaded.users.count, 1)
         XCTAssertEqual(loaded.users.first?.uid, "42")
         XCTAssertEqual(loaded.users.first?.screenName, "数码闲聊站")
@@ -50,7 +50,7 @@ final class WeiboMonitorStoreTests: XCTestCase {
             )
         }
         try await store.savePosts(uid: "1", posts: posts, now: now)
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         XCTAssertEqual(loaded.postsByUID["1"]?.count, 200)
         XCTAssertEqual(loaded.postsByUID["1"]?.first?.mid, "0")
         XCTAssertEqual(loaded.postsByUID["1"]?.last?.mid, "199")
@@ -68,7 +68,7 @@ final class WeiboMonitorStoreTests: XCTestCase {
             createdAt: now.addingTimeInterval(-31 * 24 * 60 * 60)
         )
         try await store.savePosts(uid: "1", posts: [fresh, old], now: now)
-        let loaded = await store.load()
+        let loaded = await store.load(now: now)
         XCTAssertEqual(loaded.postsByUID["1"]?.map(\.mid), ["fresh"])
     }
 

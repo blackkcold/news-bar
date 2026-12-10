@@ -3,6 +3,24 @@ import SwiftUI
 import XCTest
 @testable import NewsBar
 
+/// One rasterized render.
+///
+/// Equality is *pixel* equality: the PNG encoder can split zlib blocks
+/// differently between runs, so two encodings of the same pixels differ
+/// byte-for-byte. Comparing the encoded data made the differential tests flaky.
+/// `count` stays the PNG size the existing "did anything draw" assertions were
+/// tuned against.
+private struct RenderedImage: Equatable {
+    let png: Data
+    let pixels: Data
+
+    var count: Int { png.count }
+
+    static func == (lhs: RenderedImage, rhs: RenderedImage) -> Bool {
+        lhs.pixels == rhs.pixels
+    }
+}
+
 @MainActor
 final class ResearchReportReaderRenderingTests: XCTestCase {
     private let sizes = [
@@ -1422,7 +1440,7 @@ final class ResearchReportReaderRenderingTests: XCTestCase {
         isLegacy: Bool = false,
         isHistorical: Bool = false,
         onOpenEventTimeline: (() -> Void)? = nil
-    ) throws -> Data {
+    ) throws -> RenderedImage {
         let view = ResearchReportReader(
             report: report,
             contextID: nil,
@@ -1448,7 +1466,7 @@ final class ResearchReportReaderRenderingTests: XCTestCase {
         output: URL,
         colorScheme: ColorScheme? = nil,
         content: some View
-    ) throws -> Data {
+    ) throws -> RenderedImage {
         let settings = AppSettings()
         settings.appTheme = theme
 
@@ -1480,16 +1498,21 @@ final class ResearchReportReaderRenderingTests: XCTestCase {
 
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let bytesPerRow = bitmap.bytesPerRow
+        let pixels = Data(
+            bytes: try XCTUnwrap(bitmap.bitmapData),
+            count: bytesPerRow * bitmap.pixelsHigh
+        )
 
         let name = "\(state)-\(theme.rawValue)-\(Int(size.width))x\(Int(size.height)).png"
-        try data.write(to: output.appendingPathComponent(name))
+        try png.write(to: output.appendingPathComponent(name))
 
-        XCTAssertGreaterThan(data.count, 2_000, name)
+        XCTAssertGreaterThan(png.count, 2_000, name)
         XCTAssertGreaterThanOrEqual(bitmap.pixelsWide, Int(size.width), name)
         XCTAssertGreaterThanOrEqual(bitmap.pixelsHigh, Int(size.height), name)
 
         window.contentView = nil
-        return data
+        return RenderedImage(png: png, pixels: pixels)
     }
 }

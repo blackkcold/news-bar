@@ -46,3 +46,19 @@ extension View {
         modifier(AdaptiveColorSchemeModifier(forced: forced))
     }
 }
+
+// MARK: - Resolved Appearance
+
+extension AppSettings {
+    /// The appearance the app should pin. The model stores only strings and
+    /// the theme enum, so the SwiftUI mapping lives here instead of importing
+    /// SwiftUI into `AppSettings`. `nil` means "follow the system".
+    var resolvedColorScheme: ColorScheme? {
+        if appTheme == .retroEditorial { return .light }
+        switch colorScheme {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+}

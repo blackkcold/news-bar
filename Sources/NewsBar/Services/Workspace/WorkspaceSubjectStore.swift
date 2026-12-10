@@ -18,6 +18,45 @@ enum WorkspaceStoreError: Error, Equatable {
     case recordCleared
 }
 
+/// Result of the workspace half of a research-history clear. `.cleared` and
+/// `.alreadyEmpty` are the only success states: the latter means a replay found
+/// the link/version/state/index layer already empty and verified it.
+/// Whether the workspace layer can safely execute a destructive history clear.
+/// `.ready` carries the published generation only; it must not include a
+/// pending intent, otherwise an older intent could hide behind its own value.
+enum WorkspaceHistoryClearReadiness: Sendable, Equatable {
+    case ready(generation: Int)
+    case readOnly
+    case unsupported
+}
+
+struct WorkspaceHistoryClearOutcome: Sendable, Equatable {
+    enum Status: String, Sendable {
+        case cleared
+        /// The requested generation was already applied; the layer was
+        /// verified empty instead of being cleared again.
+        case alreadyEmpty
+        /// No clear intent is pending and the layer still holds ordinary data.
+        case notRequested
+        /// A newer build owns the clear intent. Do not guess its stages.
+        case blocked
+        /// The clear ran but the layer is not verifiably empty.
+        case incomplete
+    }
+
+    var status: Status
+    var removed: Int
+
+    var isSuccess: Bool {
+        status == .cleared || status == .alreadyEmpty
+    }
+
+    static let blocked = WorkspaceHistoryClearOutcome(status: .blocked, removed: 0)
+    static let incomplete = WorkspaceHistoryClearOutcome(status: .incomplete, removed: 0)
+    static let alreadyEmpty = WorkspaceHistoryClearOutcome(status: .alreadyEmpty, removed: 0)
+    static let notRequested = WorkspaceHistoryClearOutcome(status: .notRequested, removed: 0)
+}
+
 protocol WorkspacePersisting: Sendable {
     func bootstrap() async -> WorkspaceBootstrap
     func subjects() async -> [WorkspaceSubject]
@@ -43,13 +82,21 @@ protocol WorkspacePersisting: Sendable {
     func reportState(recordID: String) async -> WorkspaceReportState?
     func saveReportState(_ state: WorkspaceReportState) async throws
     func ensureBaselineVersion(record: ResearchRecord, subjectID: String, at: Date) async throws
-    func applyHistoryClear(now: Date) async throws -> Int
+    func applyHistoryClear(now: Date) async throws -> WorkspaceHistoryClearOutcome
+    /// Highest generation this layer has durably observed. A new clear must
+    /// start above it so a relaunch can never replay an older generation.
+    func historyClearGeneration() async -> Int
+    /// Preflight for a destructive clear. A read-only or future-version index
+    /// must fail closed before records or caches are deleted.
+    func historyClearReadiness() async -> WorkspaceHistoryClearReadiness
 }
 
 extension WorkspacePersisting {
     func reportState(recordID: String) async -> WorkspaceReportState? { nil }
     func saveReportState(_ state: WorkspaceReportState) async throws {}
-    func applyHistoryClear(now: Date) async throws -> Int { 0 }
+    func applyHistoryClear(now: Date) async throws -> WorkspaceHistoryClearOutcome { .blocked }
+    func historyClearGeneration() async -> Int { 0 }
+    func historyClearReadiness() async -> WorkspaceHistoryClearReadiness { .unsupported }
 
     @discardableResult
     func updateSubject(
@@ -138,6 +185,9 @@ actor WorkspaceSubjectStore: WorkspacePersisting {
     private let indexURL: URL
     private let versionsURL: URL
     private let statesURL: URL
+    private let searchIndexURL: URL
+    private let clearIntentStore: ResearchClearIntentStore
+    private let resetSearchIndex: (@Sendable () async -> Void)?
     private let fileManager: FileManager
     private let now: @Sendable () -> Date
 
@@ -162,6 +212,8 @@ actor WorkspaceSubjectStore: WorkspacePersisting {
     init(
         directoryURL: URL? = nil,
         fileManager: FileManager = .default,
+        clearIntentStore: ResearchClearIntentStore = ResearchClearIntentStore(),
+        resetSearchIndex: (@Sendable () async -> Void)? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         let directory = directoryURL ?? ResearchPaths.workspaceDirectory
@@ -169,6 +221,9 @@ actor WorkspaceSubjectStore: WorkspacePersisting {
         self.indexURL = directory.appendingPathComponent("workspace-v1.json")
         self.versionsURL = directory.appendingPathComponent("report-versions", isDirectory: true)
         self.statesURL = directory.appendingPathComponent("report-state", isDirectory: true)
+        self.searchIndexURL = directory.appendingPathComponent("search-index-v1.json")
+        self.clearIntentStore = clearIntentStore
+        self.resetSearchIndex = resetSearchIndex
         self.fileManager = fileManager
         self.now = now
     }
@@ -655,34 +710,83 @@ actor WorkspaceSubjectStore: WorkspacePersisting {
 
     // MARK: - Clear history
 
+    /// Highest clear generation this layer knows about, including a pending
+    /// intent that has not been applied yet. `NewsOrchestrator` starts a new
+    /// generation above this so an older operation can never replay over a
+    /// newer one after a relaunch.
+    func historyClearGeneration() async -> Int {
+        await ensureLoaded()
+        let intentGeneration: Int
+        switch clearIntentStore.load() {
+        case .none, .unsupportedVersion:
+            intentGeneration = 0
+        case let .pending(intent):
+            intentGeneration = max(0, intent.generation)
+        }
+        return max(clearGeneration, intentGeneration)
+    }
+
+    /// The published index generation only. A pending intent must not raise
+    /// this floor or an older stale intent would look like a legitimate replay.
+    func historyClearReadiness() async -> WorkspaceHistoryClearReadiness {
+        await ensureLoaded()
+        guard !readOnly else {
+            return issue == .unsupportedVersion ? .unsupported : .readOnly
+        }
+        return .ready(generation: clearGeneration)
+    }
+
     /// Drops research links, all report versions and analysis state, then
     /// deletes the rebuildable search index so cleared content cannot leak
     /// through local search. Event links and event evidence are untouched.
+    ///
+    /// Success is only reported after the resulting layer is observed empty.
+    /// A skipped replay is therefore `.alreadyEmpty`, never a bare success, and
+    /// a newer-build intent is `.blocked` without deleting anything.
     @discardableResult
-    func applyHistoryClear(now date: Date) async throws -> Int {
+    func applyHistoryClear(now date: Date) async throws -> WorkspaceHistoryClearOutcome {
         await ensureLoaded()
         guard !readOnly else { throw WorkspaceStoreError.readOnlyStore }
-        let load = ResearchClearIntentStore().load()
-        let intentGeneration: Int?
-        switch load {
+
+        var pendingIntent = false
+        var pendingGeneration = 0
+        var requestedGeneration: Int?
+        switch clearIntentStore.load() {
         case .none:
-            intentGeneration = nil
+            break
         case let .pending(intent):
+            pendingIntent = true
+            pendingGeneration = intent.generation
             if intent.generation > clearGeneration {
-                intentGeneration = intent.generation
+                requestedGeneration = intent.generation
             } else if intent.generation == 0, clearGeneration == 0 {
                 // A damaged intent is still an intent; replay once.
-                intentGeneration = 1
-            } else {
-                intentGeneration = nil
+                requestedGeneration = 1
             }
         case .unsupportedVersion:
-            // A newer build is clearing. Prune once conservatively and do not
-            // pretend nothing happened.
-            intentGeneration = clearGeneration == 0 ? 1 : nil
+            // A newer build owns the intent. Never guess its stages, delete
+            // bytes this build does not understand, or report success.
+            return .blocked
         }
-        guard let intentGeneration, intentGeneration > clearGeneration else { return 0 }
 
+        if requestedGeneration == nil {
+            if verifyHistoryCleared() {
+                if pendingIntent { clearedAt = date }
+                return .alreadyEmpty
+            }
+            // Only the generation that was actually in progress may re-clear a
+            // late write. An older stale intent must not wipe research created
+            // after a newer, completed clear.
+            guard pendingIntent, pendingGeneration >= clearGeneration else {
+                return .notRequested
+            }
+            requestedGeneration = max(clearGeneration, 1)
+        }
+        guard let targetGeneration = requestedGeneration else {
+            return verifyHistoryCleared() ? .alreadyEmpty : .incomplete
+        }
+
+        let epochBefore = epoch
         var nextSubjects = subjectsByID
         var nextUpdates = updatesBySubject
         var nextClearedIDs = clearedResearchRecordIDs
@@ -719,9 +823,9 @@ actor WorkspaceSubjectStore: WorkspacePersisting {
         removed += try removeAllFiles(in: versionsURL)
         removed += try removeAllFiles(in: statesURL)
 
-        if fileManager.fileExists(atPath: ResearchPaths.workspaceSearchIndexFile.path) {
+        if fileManager.fileExists(atPath: searchIndexURL.path) {
             do {
-                try fileManager.removeItem(at: ResearchPaths.workspaceSearchIndexFile)
+                try fileManager.removeItem(at: searchIndexURL)
             } catch {
                 throw WorkspaceStoreError.clearIncomplete
             }
@@ -733,16 +837,65 @@ actor WorkspaceSubjectStore: WorkspacePersisting {
         try writeIndex(
             subjects: nextSubjects,
             updates: nextUpdates,
-            clearGeneration: intentGeneration
+            clearGeneration: targetGeneration
         )
 
         subjectsByID = nextSubjects
         updatesBySubject = nextUpdates
-        clearGeneration = intentGeneration
+        clearGeneration = targetGeneration
         epoch += 1
-        await WorkspaceSearchIndex.shared.reset()
+        if let resetSearchIndex {
+            await resetSearchIndex()
+        } else {
+            await WorkspaceSearchIndex.shared.reset()
+        }
+        // Keep the injected directory self-consistent even when the shared
+        // index points at the production path (tests and scratch stores).
+        try? fileManager.removeItem(at: searchIndexURL)
+
+        // The epoch bump proves the workspace observation changed after this
+        // clear; the observed layer must be empty before the intent may be
+        // removed. (`>` rather than `==` so a late observer write during the
+        // index reset fails closed instead of producing a false success.)
+        guard verifyHistoryCleared(), epoch > epochBefore else {
+            throw WorkspaceStoreError.clearIncomplete
+        }
         NotificationCenter.default.post(name: .researchWorkspaceChanged, object: nil)
-        return removed
+        return WorkspaceHistoryClearOutcome(status: .cleared, removed: removed)
+    }
+
+    /// Observable definition of a cleared workspace: no research links or
+    /// research-origin leads, no report versions/states, no search index file.
+    private func verifyHistoryCleared() -> Bool {
+        for subject in subjectsByID.values {
+            if !subject.researchRecordIDs.isEmpty { return false }
+            if subject.lookupKeys.contains(where: { $0.hasPrefix("research:") }) {
+                return false
+            }
+        }
+        for candidates in updatesBySubject.values {
+            if candidates.contains(where: { $0.origin == .research }) { return false }
+        }
+        if hasClearableFiles(in: versionsURL) { return false }
+        if hasClearableFiles(in: statesURL) { return false }
+        if fileManager.fileExists(atPath: searchIndexURL.path) { return false }
+        return true
+    }
+
+    private func hasClearableFiles(in directory: URL) -> Bool {
+        guard fileManager.fileExists(atPath: directory.path) else { return false }
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            // Unreadable is not empty. The clear must stay pending.
+            return true
+        }
+        return urls.contains { url in
+            url.pathExtension.lowercased() == "json"
+                && !url.lastPathComponent.contains("-corrupt-")
+        }
     }
 
     // MARK: - Index writes
