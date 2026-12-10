@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "阅读器复用已加载页：同篇文章再开直接切回原标签页，不再新建 WebView 或整页重载；新增 reader-tabs 无头自检覆盖 6 条接管边界。",
-  "summary_en": "Reader tab takeover: reopening a loaded article switches to its tab instead of building a second WebView or reloading; a new headless reader-tabs check pins the six takeover boundaries.",
-  "validation": "2380 tests / 0 failures / 6 skipped; headless agent tier 7 steps PASS (68 tests); reader-tabs 6/6."
+  "summary": "阅读器本机优先统一搜索与显式联网；研究清除可续跑、后台无变化写入收敛，并新增 NewsBarCore 纯匹配层。",
+  "summary_en": "Local-first unified search and explicit web search in the reader; resumable research clearing, settled no-op background writes, and a pure-matching NewsBarCore layer.",
+  "validation": "2439 tests / 6 skipped / 0 failures (swift test, local); swift build --build-tests exit 0; local 3.13.0 install verified with the fixed self-signed identity."
 }
