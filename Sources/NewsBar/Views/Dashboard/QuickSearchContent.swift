@@ -5277,10 +5277,25 @@ enum QuickSearchFieldLayout {
         )
         return Rects(icon: iconRect, text: textRect, clear: clearRect)
     }
+
+    /// AppKit's field-editor focus clip expands the editor frame by a small
+    /// fixed margin (about 2.5pt horizontally). Keep the editor rect inset
+    /// from the same text lane so the visible clip stays between icon and
+    /// clear button instead of reaching into either control.
+    static let editorFocusInset: CGFloat = 3
+
+    static func editorRect(forBounds bounds: NSRect) -> NSRect {
+        let text = rects(forBounds: bounds).text
+        let dx = min(editorFocusInset, text.width / 2)
+        return text.insetBy(dx: dx, dy: 0)
+    }
 }
 
-/// NSSearchFieldCell's title/drawing/field-editor paths all derive from these
-/// three search rectangles; overriding them once keeps every path aligned.
+/// The three search rectangles drive drawing, hit testing and the public
+/// `*Bounds` properties. AppKit's actual field-editor placement passes the
+/// control's full bounds to the cell's select/edit hooks rather than
+/// consulting `searchTextRect`, so those hooks also place the editor from the
+/// same full-bounds layout exactly once.
 private final class QuickSearchFieldCell: NSSearchFieldCell {
     override func searchButtonRect(forBounds rect: NSRect) -> NSRect {
         QuickSearchFieldLayout.rects(forBounds: rect).icon
@@ -5292,6 +5307,40 @@ private final class QuickSearchFieldCell: NSSearchFieldCell {
 
     override func cancelButtonRect(forBounds rect: NSRect) -> NSRect {
         QuickSearchFieldLayout.rects(forBounds: rect).clear
+    }
+
+    override func select(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        start selStart: Int,
+        length selLength: Int
+    ) {
+        super.select(
+            withFrame: QuickSearchFieldLayout.editorRect(forBounds: controlView.bounds),
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            start: selStart,
+            length: selLength
+        )
+    }
+
+    override func edit(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        event: NSEvent?
+    ) {
+        super.edit(
+            withFrame: QuickSearchFieldLayout.editorRect(forBounds: controlView.bounds),
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            event: event
+        )
     }
 }
 
