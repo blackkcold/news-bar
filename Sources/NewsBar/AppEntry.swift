@@ -18,15 +18,9 @@ public func runApp() {
         exit(2)
     }
 
-    // The in-app language setting decides what every surface speaks: the app's
-    // own strings via `L10n`, and — through the process preference — Sparkle's
-    // update window and AppKit's standard buttons. This has to run before the
-    // first bundle localization lookup, so it comes before NSApplication.
-    ProcessLanguage.sync(language: storedAppLanguage())
-
-    // Packaged-app verification: must run before the single-instance check,
-    // NSApplication, AppDelegate, stores or any network access. Returns nil for
-    // normal launches, leaving startup untouched.
+    // Packaged-app verification: must run before language/preferences sync,
+    // the single-instance check, NSApplication, AppDelegate, stores or any
+    // network access. Returns nil for normal launches, leaving startup untouched.
     if let status = RecommendationGuideDiagnostic.runIfRequested(
         arguments: CommandLine.arguments,
         output: { FileHandle.standardOutput.write(Data(($0 + "\n").utf8)) }
@@ -46,6 +40,12 @@ public func runApp() {
         FileHandle.standardError.write(Data("reader-mode.js missing\n".utf8))
         exit(1)
     }
+
+    // The in-app language setting decides what every surface speaks: the app's
+    // own strings via `L10n`, and — through the process preference — Sparkle's
+    // update window and AppKit's standard buttons. This has to run before the
+    // first bundle localization lookup, so it comes before NSApplication.
+    ProcessLanguage.sync(language: storedAppLanguage())
 
     // Single-instance check: prevent running multiple copies.
     let bundleID = Bundle.main.bundleIdentifier ?? "com.newsbar"

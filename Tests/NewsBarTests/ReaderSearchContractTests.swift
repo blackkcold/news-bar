@@ -3,11 +3,11 @@ import Foundation
 import CoreFoundation
 import CryptoKit
 
-// C0 shared search-contract fixtures for the planned AICoreSearch harness.
-// These tests read only this repository's checked-in fixtures; they do not
-// touch another working tree, start a service, call the network, or claim a
-// released SwiftPM product. The fixture consumer below is a contract oracle,
-// not the production runner.
+// C0 shared search-contract fixtures for the AICoreSearch harness shipped in
+// AI Core v1.2.0. These tests read only this repository's checked-in fixtures;
+// they do not touch another working tree, start a service, call the network,
+// or claim live provider/model or UI integration. The fixture consumer below
+// is a contract oracle, not the production runner.
 
 private let contractUsageKeys = [
     "searches", "reads", "successfulPages", "models",

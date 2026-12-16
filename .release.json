@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "阅读器本机优先统一搜索与显式联网；研究清除可续跑、后台无变化写入收敛，并新增 NewsBarCore 纯匹配层。",
-  "summary_en": "Local-first unified search and explicit web search in the reader; resumable research clearing, settled no-op background writes, and a pure-matching NewsBarCore layer.",
-  "validation": "2439 tests / 6 skipped / 0 failures (swift test, local); swift build --build-tests exit 0; local 3.13.0 install verified with the fixed self-signed identity."
+  "summary": "阅读器侧窗搜索与可核查的 AI 摘要：本机优先、显式联网、冻结引文重试与明确的结束原因；默认接入已发布的 AI Core v1.2.0（可切本机路径或内置模式），并将资源诊断提前到偏好同步之前。",
+  "summary_en": "Reader side-window search with verifiable AI summaries: local-first results, explicit web search, frozen-evidence retries and clear end reasons; published AI Core v1.2.0 is the default (with validated local-path and built-in modes), and resource diagnostics now run before preference sync.",
+  "validation": "Offline filtered verification on the official AI Core v1.2.0 / Sparkle 2.10.1 lock: 14 tests / 0 failures (H2 adapter, recommendation-guide diagnostic, reader-mode script resource, process language); swift package resolve and dump-package three-mode/conflict checks passed. Full suite, signing, packaging and delta checks are not run in this release PR step."
 }

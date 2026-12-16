@@ -2,18 +2,39 @@
 import Foundation
 import PackageDescription
 
-// Optional local AI Core development wiring (N1/N2).
+// AI Core wiring (v3.14.0).
 //
-// The default manifest has no AI Core dependency and compiles the built-in
-// bridge. Setting NEWSBAR_AI_CORE_PATH to an ai-core checkout adds the local
-// SwiftPM package, its AICoreSearch product, and an explicit compile-time
-// define to the app and test targets that need it. The define is authoritative:
-// a stale AICoreSearch module left in the same .build directory cannot activate
-// the integration when the environment variable is absent, and a set variable
-// with a missing checkout fails the manifest loudly instead of silently falling
-// back. No remote version is invented and Sparkle stays pinned/unchanged.
-let rawAICorePath = ProcessInfo.processInfo.environment["NEWSBAR_AI_CORE_PATH"]?
+// Default: depend on the published AI Core v1.2.0 SwiftPM product and compile
+// the integrated H2 adapter (`NEWSBAR_AI_CORE`).
+// Local development: an explicit non-empty NEWSBAR_AI_CORE_PATH selects a
+// validated local checkout instead of the remote package, still compiling the
+// same integrated adapter.
+// Built-in mode: NEWSBAR_AI_CORE_LEGACY=1 removes the AI Core dependency and
+// compiles the legacy bridge (`NEWSBAR_AI_CORE_LEGACY`).
+// Invalid values, invalid local paths and conflicting switches fail loudly.
+let environment = ProcessInfo.processInfo.environment
+let rawLegacy = environment["NEWSBAR_AI_CORE_LEGACY"]
+let legacyMode: Bool
+switch rawLegacy {
+case nil, "", "0":
+    legacyMode = false
+case "1":
+    legacyMode = true
+default:
+    fatalError(
+        "NEWSBAR_AI_CORE_LEGACY must be 0 or 1 (got '\(rawLegacy ?? "")'). "
+            + "Unset it for the published AI Core v1.2.0 dependency or set 1 for built-in mode."
+    )
+}
+let rawAICorePath = environment["NEWSBAR_AI_CORE_PATH"]?
     .trimmingCharacters(in: .whitespacesAndNewlines)
+let hasLocalAICorePath = !(rawAICorePath ?? "").isEmpty
+if legacyMode && hasLocalAICorePath {
+    fatalError(
+        "NEWSBAR_AI_CORE_LEGACY=1 conflicts with NEWSBAR_AI_CORE_PATH. "
+            + "Unset one of them: legacy mode has no AI Core dependency."
+    )
+}
 let localAICorePath: String?
 if let rawAICorePath, !rawAICorePath.isEmpty {
     let expanded = (rawAICorePath as NSString).expandingTildeInPath
@@ -28,23 +49,29 @@ if let rawAICorePath, !rawAICorePath.isEmpty {
         fatalError(
             "NEWSBAR_AI_CORE_PATH is set to '\(rawAICorePath)' (resolved to '\(resolved)') "
                 + "but no Package.swift exists there. Point it at the local ai-core checkout "
-                + "or unset it for the default build."
+                + "or unset it for the published v1.2.0 dependency."
         )
     }
     localAICorePath = resolved
 } else {
     localAICorePath = nil
 }
-let aiCoreDependencies: [Package.Dependency] = localAICorePath.map { path -> [Package.Dependency] in
-    [.package(name: "AICoreSearch", path: path)]
-} ?? []
-let aiCoreProduct: [Target.Dependency] = localAICorePath == nil
+let aiCoreDependencies: [Package.Dependency]
+if legacyMode {
+    aiCoreDependencies = []
+} else if let localAICorePath {
+    aiCoreDependencies = [.package(name: "ai-core", path: localAICorePath)]
+} else {
+    aiCoreDependencies = [
+        .package(url: "https://github.com/blackkcold/ai-core.git", exact: "1.2.0"),
+    ]
+}
+let aiCoreProduct: [Target.Dependency] = legacyMode
     ? []
-    : [.product(name: "AICoreSearch", package: "AICoreSearch")]
-// Always emit one of two distinct settings so switching between local
-// integration and the default build changes the compile command signature and
-// cannot reuse the other mode's cached Swift module from the same .build path.
-let aiCoreSwiftSettings: [SwiftSetting] = localAICorePath == nil
+    : [.product(name: "AICoreSearch", package: "ai-core")]
+// Always emit exactly one compile condition so modes are mutually exclusive
+// and cannot reuse another mode's cached Swift module in the same .build path.
+let aiCoreSwiftSettings: [SwiftSetting] = legacyMode
     ? [.define("NEWSBAR_AI_CORE_LEGACY")]
     : [.define("NEWSBAR_AI_CORE")]
 
