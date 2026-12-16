@@ -209,7 +209,9 @@ final class ReaderAutoSearchSessionTests: XCTestCase {
         XCTAssertEqual(batches.first?.isFinal, false)
         XCTAssertEqual(batches.last?.isFinal, true)
         XCTAssertEqual(batches.last?.candidates.count, 2)
-        XCTAssertEqual(calls.current, 1)
+        // The reader's wording runs first; the preplanned expansion query runs
+        // once in the same bounded initial pass.
+        XCTAssertEqual(calls.current, 2)
 
         let pages = raPages(in: events)
         XCTAssertEqual(pages.count, 1)

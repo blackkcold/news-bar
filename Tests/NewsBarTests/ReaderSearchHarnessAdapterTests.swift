@@ -185,6 +185,39 @@ final class ReaderSearchHarnessAdapterTests: XCTestCase {
         XCTAssertTrue((withoutTools.visibleBySource[1] ?? "").contains("预计下季度"))
     }
 
+    func testOnlineSupplementReserveLeavesVisibleCharacterHeadroom() throws {
+        let sources = (1...3).map { index in
+            let sentences = (1...80).map { ordinal in
+                String(repeating: "量子加密通信骨干网络试点进展与安全评估显示延迟继续下降，", count: 5)
+                    + "第\(ordinal)项。"
+            }.joined()
+            return harnessSource(index: index, text: sentences, title: "量子加密 \(index)")
+        }
+        let intent = harnessIntent(query: "量子加密", kind: .term)
+        let full = try ReaderSearchHarnessAdapter.probeWindow(
+            sources: sources,
+            intent: intent,
+            question: "量子加密",
+            offerTools: true
+        )
+        let reserved = try ReaderSearchHarnessAdapter.probeWindow(
+            sources: sources,
+            intent: intent,
+            question: "量子加密",
+            offerTools: true,
+            supplementReserveCharacters: 1_500
+        )
+        let fullCount = full.visibleBySource.values.reduce(0) { $0 + $1.count }
+        let reservedCount = reserved.visibleBySource.values.reduce(0) { $0 + $1.count }
+        XCTAssertGreaterThan(fullCount, reservedCount)
+        XCTAssertLessThanOrEqual(
+            reservedCount,
+            ReaderAutoSearchSummaryBuilder.maxTotalCharacters - 1_400,
+            "the initial window must keep room for one supplemental page"
+        )
+        XCTAssertFalse(reserved.visibleBySource[1]?.isEmpty ?? true)
+    }
+
     func testH2ServicePublishesSummaryOnlyThroughOrderedDeliveryCallback() async throws {
         let runID = UUID()
         let modelCalls = HarnessLockedCounter()
@@ -562,7 +595,7 @@ final class ReaderSearchHarnessAdapterTests: XCTestCase {
         input.reason = completion.diagnostics.reason
         input.notes = completion.diagnostics.notes
         input.outcome = completion.diagnostics.summaryOutcome
-        XCTAssertEqual(ReaderSearchFeedback.resolve(input), .none)
+        XCTAssertEqual(ReaderSearchFeedback.resolve(input), .notice(.noIncrement, nil))
         XCTAssertNotEqual(
             ReaderSearchFeedback.resolve(input),
             .notice(.summaryConnectionFailed, nil)

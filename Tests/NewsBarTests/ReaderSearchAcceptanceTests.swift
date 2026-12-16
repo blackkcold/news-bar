@@ -345,8 +345,8 @@ final class ReaderSearchAcceptanceTests: XCTestCase {
                            "\(sample.id): hidden model dispatch")
             XCTAssertLessThanOrEqual(diagnostics.summaryDispatches, 1,
                                      "\(sample.id): one summary dispatch at most")
-            XCTAssertEqual(diagnostics.searchDispatches, 1,
-                           "\(sample.id): search must run once, not globally disabled")
+            XCTAssertEqual(diagnostics.searchDispatches, 2,
+                           "\(sample.id): original and preplanned expansion searches must both run")
             XCTAssertEqual(leaked.current, 0, "\(sample.id): local-only row leaked into prompt")
             XCTAssertEqual(missing.current, 0, "\(sample.id): locked quote missing from prompt")
 
@@ -405,7 +405,7 @@ final class ReaderSearchAcceptanceTests: XCTestCase {
         XCTAssertEqual(missedPositive, 0, "no wrong positive answer may be tolerated")
         XCTAssertEqual(negativeReturned, 0, "negative holdout must never return an answer")
         XCTAssertEqual(negativeRejected, 12, "all 12 negatives must be rejected")
-        XCTAssertEqual(totalSearchDispatches, 24)
+        XCTAssertEqual(totalSearchDispatches, 48)
         XCTAssertEqual(leakedTotal, 0, "local-only rows must never enter the prompt")
         XCTAssertEqual(missingTotal, 0, "the locked quote must stay in the prompt")
         XCTAssertLessThanOrEqual(maxSummaryDispatches, 1)

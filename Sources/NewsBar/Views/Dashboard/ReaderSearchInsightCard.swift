@@ -24,6 +24,7 @@ struct ReaderSearchInsightCard: View {
     let onOpenSource: (URL) -> Void
     let returnToSummaryRequest: Int
     let delivery: Delivery
+    let limitationText: String?
 
     @Environment(\.newsBarTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -47,7 +48,8 @@ struct ReaderSearchInsightCard: View {
         onToggleQuotes: @escaping () -> Void,
         onOpenSource: @escaping (URL) -> Void,
         returnToSummaryRequest: Int = 0,
-        delivery: Delivery = .complete
+        delivery: Delivery = .complete,
+        limitationText: String? = nil
     ) {
         self.points = points
         self.sources = sources
@@ -57,6 +59,7 @@ struct ReaderSearchInsightCard: View {
         self.onOpenSource = onOpenSource
         self.returnToSummaryRequest = returnToSummaryRequest
         self.delivery = delivery
+        self.limitationText = limitationText
     }
 
     private var isRetro: Bool { theme == .retroEditorial }
@@ -272,7 +275,7 @@ struct ReaderSearchInsightCard: View {
     ) -> some View {
         let displayed: [ReaderAutoSearchSummary.Point] = expanded
             ? pairedPoints
-            : Array(pairedPoints.prefix(1))
+            : Array(pairedPoints.prefix(2))
         return VStack(alignment: .leading, spacing: ReaderSearchMetrics.cardHeaderBodySpacing) {
             header(citations: citations, inProgress: false)
             if expanded {
@@ -289,9 +292,22 @@ struct ReaderSearchInsightCard: View {
                 }
                 .padding(.top, ReaderSearchMetrics.cardHeaderBodySpacing)
                 .accessibilityElement(children: .contain)
-            } else if let first = displayed.first {
-                answerText(first, citations: citations)
-                    .padding(.top, ReaderSearchMetrics.cardHeaderBodySpacing)
+            } else if !displayed.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(displayed) { point in
+                        answerText(point, citations: citations)
+                    }
+                }
+                .padding(.top, ReaderSearchMetrics.cardHeaderBodySpacing)
+            }
+            if let limitationText, !limitationText.isEmpty {
+                Text(verbatim: limitationText)
+                    .font(.system(size: progressFontSize, weight: .regular, design: fontDesign))
+                    .foregroundStyle(mutedColor)
+                    .lineSpacing(progressLineSpacing)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
             }
         }
     }

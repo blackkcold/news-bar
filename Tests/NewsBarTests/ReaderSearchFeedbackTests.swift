@@ -538,7 +538,7 @@ final class ReaderSearchFeedbackTests: XCTestCase {
         XCTAssertEqual(ReaderSearchFeedback.resolve(neutral), .notice(.insufficientText, nil))
     }
 
-    func testRow12NoIncrementOnlyForExplicitQuestions() {
+    func testRow12NoIncrementIsVisibleForQuestionsAndOrdinaryTopics() {
         var question = ReaderSearchFeedback.Input()
         question.phase = .completed
         question.hasWebRows = true
@@ -548,8 +548,9 @@ final class ReaderSearchFeedbackTests: XCTestCase {
         XCTAssertEqual(copy(.notice(.noIncrement, nil), input: question, .zh), "没有找到标题之外、可核实的补充。")
         XCTAssertEqual(copy(.notice(.noIncrement, nil), input: question, .en), "No supported detail beyond the headline.")
 
+        // An ordinary topic must not lose its AI slot silently either.
         question.isQuestion = false
-        XCTAssertEqual(ReaderSearchFeedback.resolve(question), .none)
+        XCTAssertEqual(ReaderSearchFeedback.resolve(question), .notice(.noIncrement, nil))
 
         var unsupported = question
         unsupported.outcome = .noInsight
@@ -557,7 +558,15 @@ final class ReaderSearchFeedbackTests: XCTestCase {
         unsupported.isQuestion = true
         XCTAssertEqual(ReaderSearchFeedback.resolve(unsupported), .notice(.noIncrement, nil))
         unsupported.isQuestion = false
-        XCTAssertEqual(ReaderSearchFeedback.resolve(unsupported), .none)
+        XCTAssertEqual(ReaderSearchFeedback.resolve(unsupported), .notice(.noIncrement, nil))
+
+        // The same non-silent rule applies when no web row is visible.
+        var withoutRows = question
+        withoutRows.hasWebRows = false
+        withoutRows.outcome = .noInsight
+        withoutRows.reason = nil
+        withoutRows.notes = []
+        XCTAssertEqual(ReaderSearchFeedback.resolve(withoutRows), .notice(.noIncrement, nil))
     }
 
     func testRow13ConfigurationQuotaAndIdentity() {

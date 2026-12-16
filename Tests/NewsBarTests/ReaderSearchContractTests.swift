@@ -29,7 +29,7 @@ private let contractBudgetCeilings: [String: Double] = [
     "maxSearches": 6,
     "maxCandidates": 24,
     "maxReadDispatches": 5,
-    "maxSuccessfulPages": 3,
+    "maxSuccessfulPages": 4,
     "maxConcurrentReads": 2,
     "maxModelDispatches": 2,
     "dailySearchLimit": 20,
@@ -58,10 +58,10 @@ private let contractCapabilityKeys = [
 ]
 private let contractFixtureFiles = ["request.schema.json", "event.schema.json", "cases.jsonl"]
 private let contractPinnedSHA256: [String: String] = [
-    "v1/request.schema.json": "8cb43bb18e2fda208a51ce38936d05e20406da1c0b5c51cadcbda517faa68637",
+    "v1/request.schema.json": "8a55849f54c53d23c1a34da2d0bc9069b92b71b247cf0e81d2e6e911800ed3f7",
     "v1/event.schema.json": "439ccc54be3dcb775b5c34193aa8bf26a769f21ee86213a77e8c84ce89bf289f",
     "v1/cases.jsonl": "d081739d284ab8596b55349298325bb4bec905b6284f05fc7182a3ec57ad08f1",
-    "v2/request.schema.json": "060cfeadf8f2475de60c75c176395f282f63a0b38d9d38be7eb2f142a5e92e0a",
+    "v2/request.schema.json": "fdcdea5c7c7510ca2c5ba141249b468f92a30a0bb41f15813804e0b81d9b9dc7",
     "v2/event.schema.json": "080dc6afe5a8faaf16f7ce4b3d31beee07343916156ae5bbd893657f53db269d",
     "v2/cases.jsonl": "717bfc715c32ecaead620b01cbd06e3610e0534077fa84acd0fce7f1e32b7817",
 ]

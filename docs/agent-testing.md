@@ -35,7 +35,7 @@ bash scripts/agent-test.sh --tier all --json # 机器可读报告
 
 NewsBar 通过可选的嵌入式 `AICoreSearch` SwiftPM 模块接入 AI Core；该模块由宿主注入检索、模型、策略与最终校验端口，不是独立 HTTP API，也不需要 Python 服务或常驻进程。清单明确区分三种互斥模式：
 
-- **默认（已发布依赖）**：未设置本地路径和 legacy 开关时，使用公开的 AI Core `v1.2.0` 精确依赖（`Package.resolved` 锁定 `adabe57b43bf5a51ee5eeb1c8cdaef9bae700440`）与 Sparkle `2.10.1`，定义 `NEWSBAR_AI_CORE`，启用单一模型循环及真实 H2 阶段。
+- **默认（已发布依赖）**：未设置本地路径和 legacy 开关时，使用公开的 AI Core `v1.3.0` 精确依赖（`Package.resolved` 锁定 `ecbd76c5ba5630e4b2cbfe1630d2eccb0065d39d`）与 Sparkle `2.10.1`，定义 `NEWSBAR_AI_CORE`，启用单一模型循环及真实 H2 阶段。
 - **本机开发路径**：显式设置非空 `NEWSBAR_AI_CORE_PATH`（路径或相对路径，不要把绝对个人路径写入仓库或文档）且目录含 `Package.swift` 时，接入本地 `AICoreSearch`，仍编译 `NEWSBAR_AI_CORE`；无效路径会使清单明确失败。
 - **内置模式**：仅在 `NEWSBAR_AI_CORE_LEGACY=1` 时移除 AI Core 依赖并编译 `NEWSBAR_AI_CORE_LEGACY` 内置路径。该开关与 `NEWSBAR_AI_CORE_PATH` 同时使用、取 `0`/`1` 以外的值或路径无效都会明确失败，不会静默回退。`NEWSBAR_AI_CORE` 与 `NEWSBAR_AI_CORE_LEGACY` 始终互斥，并同时作用于已接入的 app/test target。
 
