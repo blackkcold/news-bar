@@ -362,6 +362,15 @@ final class SearchAttemptTicket: @unchecked Sendable {
         consumed += 1
         return true
     }
+
+    /// Rolls back a tentative slot when the transport commit's durable write
+    /// failed and nothing was sent.
+    func refund() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard consumed > 0 else { return }
+        consumed -= 1
+    }
 }
 
 /// Settings-facing provider state. Deliberately coarse: it explains why the

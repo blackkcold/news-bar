@@ -170,6 +170,60 @@ final class QuickSearchRenderingTests: XCTestCase {
         XCTAssertLessThanOrEqual(host.fittingSize.width, 332.5)
     }
 
+    func testQuickSearchFitsNarrowNetWidthsInBothLanguages() throws {
+        let output = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/auxiliary-rail-ui-validation")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+        for width in [CGFloat(308), CGFloat(328)] {
+            for language in [AppLanguage.zh, .en] {
+                for surface in [QuickSearchSurface.local, .archive] {
+                    let settings = AppSettings()
+                    settings.appTheme = .modern
+                    let content = QuickSearchContent(
+                        model: QuickSearchModel(),
+                        aiModel: AISearchPanelModel(privacyAcknowledged: true),
+                        archiveController: AISearchArchiveController(),
+                        activeNewsItems: [],
+                        readingHistory: [],
+                        settings: settings,
+                        language: language,
+                        surface: .constant(surface),
+                        selectedArchiveEntry: .constant(nil),
+                        isActive: true,
+                        fillsAvailableHeight: true,
+                        availableHeight: 451,
+                        onOpenResult: { _ in },
+                        onOpenSource: { _ in },
+                        onConfigureAI: {}
+                    )
+                    .environment(settings)
+                    .environment(\.newsBarTheme, AppTheme.modern)
+                    .frame(width: width, height: 451)
+
+                    let image = try Self.render(content, size: CGSize(width: width, height: 451))
+                    XCTAssertGreaterThan(
+                        image.count,
+                        500,
+                        "\(surface.rawValue) must render at net width \(Int(width)) in \(language.rawValue)"
+                    )
+                    try image.write(to: output.appendingPathComponent(
+                        "quick-search-\(surface.rawValue)-\(language.rawValue)-\(Int(width)).png"
+                    ))
+
+                    let host = NSHostingView(rootView: content)
+                    host.frame = NSRect(x: 0, y: 0, width: width, height: 451)
+                    host.layoutSubtreeIfNeeded()
+                    XCTAssertLessThanOrEqual(
+                        host.fittingSize.width,
+                        width + 0.5,
+                        "\(surface.rawValue) must not overflow net width \(Int(width))"
+                    )
+                }
+            }
+        }
+    }
+
     private static func render<Content: View>(_ view: Content, size: CGSize) throws -> Data {
         let host = NSHostingView(rootView: ZStack {
             Color(nsColor: .windowBackgroundColor)

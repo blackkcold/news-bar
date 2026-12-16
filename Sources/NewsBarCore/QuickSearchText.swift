@@ -10,7 +10,10 @@ import Foundation
 ///   "华为发布新手机" without a dictionary;
 /// - a digit-bearing token (a model number) is a hard signature. "iPhone 16"
 ///   must not match "iPhone 15", and "Fold6" must not match "Fold5" merely
-///   because the article mentions both products.
+///   because the article mentions both products;
+/// - a Latin word must appear as a whole token. Substring matching let "work"
+///   answer "network" and "ai" answer "said", which is the main source of
+///   mixed-script false recall in a bilingual query.
 ///
 /// This type has no storage and no I/O. It is shared by the in-memory reader
 /// results and the persistent workspace index so both rank the same way.
@@ -25,6 +28,36 @@ package enum QuickSearchText {
         package let compact: String
         package let isCJKOnly: Bool
         package let cjkBigrams: [String]
+        /// Any CJK scalar. A mixed CJK/Latin segment is matched by its literal
+        /// text only: bigrams would cut across scripts.
+        package let hasCJK: Bool
+        package let hasDigit: Bool
+        /// Every scalar is a Latin letter (no digits, no CJK). Only this shape
+        /// gets word-boundary matching, which is what stops "work" from
+        /// answering "network" while "Fold6" still answers "Fold 6".
+        package let isLatinWord: Bool
+        /// An article, preposition or particle such as "at" or "的".
+        ///
+        /// It stays in `text` so a phrase like "Apple at Work" is compared
+        /// verbatim, but it is not a requirement of its own; see
+        /// `Query.requirements`. A stop word that carries the whole query
+        /// (the user typed only "at") is still required.
+        package let isStopWord: Bool
+
+        package init(text: String) {
+            let scalars = Array(text.unicodeScalars)
+            let cjkOnly = !scalars.isEmpty && scalars.allSatisfy(QuickSearchText.isCJK)
+            self.text = text
+            self.compact = QuickSearchText.compact(text)
+            self.isCJKOnly = cjkOnly
+            self.cjkBigrams = cjkOnly ? QuickSearchText.bigrams(text) : []
+            self.hasCJK = scalars.contains(where: QuickSearchText.isCJK)
+            self.hasDigit = scalars.contains { CharacterSet.decimalDigits.contains($0) }
+            self.isLatinWord = !scalars.isEmpty && scalars.allSatisfy { scalar in
+                CharacterSet.letters.contains(scalar) && !QuickSearchText.isCJK(scalar)
+            }
+            self.isStopWord = QuickSearchText.stopWords.contains(text)
+        }
     }
 
     package struct Query: Sendable, Equatable {
@@ -34,7 +67,13 @@ package enum QuickSearchText {
         /// `normalized` with every space removed. Model names are compared here
         /// so "Fold 6" and "Fold6" are the same product.
         package let compact: String
+        /// Every query segment, including stop words. Phrase comparison, the
+        /// excerpt and highlighting all use this list unchanged.
         package let terms: [Term]
+        /// One entry per thing the query actually asks for: a single term, or a
+        /// pair of terms that name the same entity in two scripts. Indices point
+        /// into `terms`.
+        package let requirements: [[Int]]
         /// Adjacent alpha/CJK + digit pairs. Every signature must occur in the
         /// document as a token or adjacent-token window, which prevents a
         /// 15-series article from answering a 16-series query.
@@ -42,6 +81,7 @@ package enum QuickSearchText {
 
         package var isEmpty: Bool { normalized.isEmpty }
         package var hasModelSignature: Bool { !modelSignatures.isEmpty }
+        package var requirementCount: Int { requirements.count }
     }
 
     // MARK: - Normalization
@@ -89,6 +129,7 @@ package enum QuickSearchText {
             normalized: normalized,
             compact: compact,
             terms: terms,
+            requirements: requirements(in: terms),
             modelSignatures: modelSignatures(in: normalized)
         )
     }
@@ -100,22 +141,59 @@ package enum QuickSearchText {
             .split(separator: " ")
             .map(String.init)
             .filter { !$0.isEmpty }
-            .map { segment in
-                let scalars = Array(segment.unicodeScalars)
-                let isCJKOnly = !scalars.isEmpty && scalars.allSatisfy(isCJK)
-                return Term(
-                    text: segment,
-                    compact: compact(segment),
-                    isCJKOnly: isCJKOnly,
-                    cjkBigrams: isCJKOnly ? bigrams(segment) : []
-                )
-            }
+            .map(Term.init(text:))
+    }
+
+    /// Word tokens of already-normalized text. Punctuation became a space in
+    /// `normalized`, so a plain split is a token split.
+    package static func tokens(in normalized: String) -> [String] {
+        normalized.split(separator: " ").map(String.init)
     }
 
     static func bigrams(_ value: String) -> [String] {
         let characters = Array(value)
         guard characters.count > 1 else { return characters.map(String.init) }
         return (0..<(characters.count - 1)).map { String(characters[$0...($0 + 1)]) }
+    }
+
+    /// Collapses the query into the things it asks for.
+    ///
+    /// A stop word is not a requirement when anything else is present, so
+    /// "Apple at Work" asks for two things, not three, and the "at" inside the
+    /// phrase cannot make an unrelated page look half-matched.
+    ///
+    /// A bilingual query that opens with both scripts for one name
+    /// ("苹果 Apple at Work 活动") is the explicit clue that the two spellings
+    /// are the same entity. The leading pair becomes one requirement, so an
+    /// English page may satisfy it by "Apple" while a Chinese page may satisfy
+    /// it by "苹果". This is deliberately narrow: it needs at least three
+    /// requirements (a name plus a topic), so "iPhone 销量" is still two plain
+    /// requirements and a page that only says "销量" cannot match it. No
+    /// cross-language dictionary is involved.
+    static func requirements(in terms: [Term]) -> [[Int]] {
+        guard !terms.isEmpty else { return [] }
+
+        let contentIndices = terms.indices.filter { !terms[$0].isStopWord }
+        guard !contentIndices.isEmpty else {
+            return terms.indices.map { [$0] }
+        }
+
+        var groups: [[Int]] = []
+        var position = 0
+        if contentIndices.count >= 3, contentIndices[0] + 1 == contentIndices[1] {
+            let first = terms[contentIndices[0]]
+            let second = terms[contentIndices[1]]
+            if (first.isCJKOnly && second.isLatinWord)
+                || (first.isLatinWord && second.isCJKOnly) {
+                groups.append([contentIndices[0], contentIndices[1]])
+                position = 2
+            }
+        }
+        while position < contentIndices.count {
+            groups.append([contentIndices[position]])
+            position += 1
+        }
+        return groups
     }
 
     /// A model number is any token containing a digit. A pure number is joined
@@ -179,7 +257,13 @@ package enum QuickSearchText {
     /// Token-aware signature matching. Substring matching alone would let
     /// "16" match "16e"/"16GB"; a token or adjacent-token window is required.
     package static func containsSignature(_ signature: String, in normalized: String) -> Bool {
-        let tokens = normalized.split(separator: " ").map { compact(String($0)) }
+        containsSignature(signature, tokens: tokens(in: normalized))
+    }
+
+    /// Same rule as `containsSignature(_:in:)`, with the document's tokens
+    /// already split. Scoring uses this so one document is tokenized once
+    /// instead of once per query signature.
+    package static func containsSignature(_ signature: String, tokens: [String]) -> Bool {
         guard !tokens.isEmpty else { return false }
 
         for token in tokens {
@@ -262,18 +346,43 @@ package enum QuickSearchText {
             || token.unicodeScalars.contains(where: isCJK)
     }
 
+    /// Function words that never carry a topic by themselves. The list is
+    /// small and closed on purpose: removing "work", "apple" or "new" would
+    /// silently drop real query terms.
     private static let stopWords: Set<String> = [
         "和", "与", "的", "及", "或", "在", "是", "了", "吗", "呢", "个", "款",
         "and", "or", "of", "the", "for", "with", "to", "in", "on", "at",
+        "a", "an", "by", "from", "as", "is", "are", "was", "were", "be",
+        "it", "its", "this", "that", "vs", "versus", "via", "about",
     ]
 
     // MARK: - Matching primitives
 
     /// Whether one query segment is present. CJK segments allow a two-bigram
     /// majority so an unsegmented compound still finds a longer sentence.
+    ///
+    /// Latin words are matched against whole tokens. A Latin term with digits
+    /// stays on the compact path so "fold6" still finds "fold 6"; a pure
+    /// letter term additionally accepts a digit-suffixed token ("fold" finds
+    /// "fold6") but never a substring ("work" does not find "network").
     package static func termIsSatisfied(_ term: Term, in normalized: String) -> Bool {
-        if normalized.contains(term.text) { return true }
-        if term.isCJKOnly {
+        evaluate(
+            term,
+            normalized: normalized,
+            compactText: compact(normalized),
+            tokens: tokens(in: normalized)
+        )
+    }
+
+    static func evaluate(
+        _ term: Term,
+        normalized: String,
+        compactText: String,
+        tokens: [String]
+    ) -> Bool {
+        if term.hasCJK {
+            if normalized.contains(term.text) { return true }
+            guard term.isCJKOnly else { return false }
             let grams = term.cjkBigrams
             guard !grams.isEmpty else { return false }
             if grams.count == 1 {
@@ -283,8 +392,86 @@ package enum QuickSearchText {
             let required = max(2, Int((Double(grams.count) * 0.66).rounded(.up)))
             return matched >= required
         }
-        // "Fold6" in the query must also find "Fold 6" in a title.
-        return compact(normalized).contains(term.compact)
+        if term.hasDigit {
+            // Model spellings join across a space ("fold6" ↔ "fold 6") and a
+            // product may add a variant suffix, so the compact form is kept.
+            return compactText.contains(term.compact)
+        }
+        for token in tokens {
+            if token == term.text { return true }
+            // "fold" answers "fold6": the join is a model spelling, not a
+            // substring coincidence.
+            if token.hasPrefix(term.text) {
+                let remainder = token.dropFirst(term.text.count)
+                if !remainder.isEmpty, remainder.allSatisfy({
+                    $0.isNumber
+                }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Exact token-sequence phrase presence. " ai " does not occur in
+    /// " said the model ", while " apple at work " does occur in
+    /// " apple at work 活动 ". CJK compounds are unchanged: they rely on the
+    /// bigram rule above.
+    package static func containsPhrase(_ phrase: String, in normalized: String) -> Bool {
+        guard !phrase.isEmpty, !normalized.isEmpty else { return false }
+        return (" " + normalized + " ").contains(" " + phrase + " ")
+    }
+
+    /// A document prepared once for one query: normalized title variants,
+    /// compact forms and split tokens. Scoring reuses these across every term
+    /// and signature instead of re-normalizing and re-compacting per check.
+    ///
+    /// It is `Sendable` and holds no references to app models, so the pure
+    /// scoring loop can run off the main actor unchanged.
+    package struct PreparedDocument: Sendable, Equatable {
+        package let titleVariants: [String]
+        package let titleNormalized: String
+        package let titleCompact: String
+        package let titleTokens: [String]
+        package let bodyNormalized: String
+        package let bodyCompact: String
+        package let bodyTokens: [String]
+
+        package init(title: String, aliases: [String] = [], body: String = "", url: String? = nil) {
+            let variants = ([title] + aliases)
+                .map(QuickSearchText.normalized)
+                .filter { !$0.isEmpty }
+            let titleText = variants.joined(separator: " ")
+            let bodySource = [body, url ?? ""]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let bodyText = QuickSearchText.normalized(bodySource)
+
+            self.titleVariants = variants
+            self.titleNormalized = titleText
+            self.titleCompact = QuickSearchText.compact(titleText)
+            self.titleTokens = QuickSearchText.tokens(in: titleText)
+            self.bodyNormalized = bodyText
+            self.bodyCompact = QuickSearchText.compact(bodyText)
+            self.bodyTokens = QuickSearchText.tokens(in: bodyText)
+        }
+
+        package func termIsSatisfied(_ term: Term, inTitle: Bool) -> Bool {
+            guard inTitle else {
+                return QuickSearchText.evaluate(
+                    term,
+                    normalized: bodyNormalized,
+                    compactText: bodyCompact,
+                    tokens: bodyTokens
+                )
+            }
+            return QuickSearchText.evaluate(
+                term,
+                normalized: titleNormalized,
+                compactText: titleCompact,
+                tokens: titleTokens
+            )
+        }
     }
 
     /// Hit-centred short excerpt. The full page is never stored; callers pass
@@ -299,10 +486,15 @@ package enum QuickSearchText {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "" }
 
+        // A lone "at" would center the excerpt on the first preposition in the
+        // page. When content terms exist, they choose the excerpt.
+        let contentTerms = query.terms.filter { !$0.isStopWord }
+        let needleTerms = contentTerms.isEmpty ? query.terms : contentTerms
+
         var needles: [String] = []
         if !query.raw.isEmpty { needles.append(query.raw) }
-        needles.append(contentsOf: query.terms.map(\.text))
-        for term in query.terms where term.isCJKOnly {
+        needles.append(contentsOf: needleTerms.map(\.text))
+        for term in needleTerms where term.isCJKOnly {
             needles.append(contentsOf: term.cjkBigrams)
         }
         needles = needles

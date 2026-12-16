@@ -46,6 +46,20 @@ final class AIQuotaStore: Sendable {
         fileprivate let id: UUID
         fileprivate let day: Int
         fileprivate let costMicros: Int64
+        fileprivate let originRawValue: String
+
+        /// Identity is the reservation handle, not its current estimate: a
+        /// pre-dispatch reprice may raise `costMicros` while the caller still
+        /// holds the same handle for settle/release.
+        static func == (lhs: Reservation, rhs: Reservation) -> Bool {
+            lhs.id == rhs.id && lhs.day == rhs.day && lhs.originRawValue == rhs.originRawValue
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(id)
+            hasher.combine(day)
+            hasher.combine(originRawValue)
+        }
     }
 
     /// Every added field must decode with a default. A missing key must never
@@ -208,7 +222,12 @@ final class AIQuotaStore: Sendable {
             record.count = nextCount
             record.origins[origin.rawValue] = nextOriginCount
             record.costMicros = nextCost
-            let reservation = Reservation(id: UUID(), day: today, costMicros: reserved)
+            let reservation = Reservation(
+                id: UUID(),
+                day: today,
+                costMicros: reserved,
+                originRawValue: origin.rawValue
+            )
             let rolledOver = state.record.map { $0.day != today } ?? false
 
             do {
@@ -222,6 +241,192 @@ final class AIQuotaStore: Sendable {
                 state.availability = AIQuotaStore.availability(for: error)
                 return nil
             }
+        }
+    }
+
+    /// Atomically reserve one dispatch per entry in `reservedCostsMicros`.
+    ///
+    /// All entries are checked against the policy and committed in one locked
+    /// write, so a two-dispatch tool budget is either fully reserved or not
+    /// reserved at all. Every returned handle can be settled or released
+    /// independently. Existing single-dispatch callers are unchanged.
+    func reserveTrackedDispatches(
+        _ origin: AIQuotaOrigin,
+        policy: AIQuotaPolicy,
+        reservedCostsMicros: [Int64],
+        at date: Date = Date()
+    ) -> [Reservation]? {
+        guard !reservedCostsMicros.isEmpty else { return [] }
+        return lock.withLock { state in
+            guard state.availability.isUsable else { return nil }
+            let today = AIQuotaStore.dayKey(for: date, calendar: calendar)
+            // A backward clock adjustment must not reopen yesterday's budget.
+            guard (state.record?.day ?? today) <= today else { return nil }
+            var record = AIQuotaStore.rolling(state.record, to: today)
+            var simulatedCount = record.count
+            var simulatedCost = record.costMicros
+            var costs: [Int64] = []
+            costs.reserveCapacity(reservedCostsMicros.count)
+            for rawCost in reservedCostsMicros {
+                let reserved = max(0, rawCost)
+                let (nextCost, costOverflow) = simulatedCost.addingReportingOverflow(reserved)
+                guard !costOverflow,
+                      !policy.blocks(count: simulatedCount, costMicros: nextCost) else {
+                    return nil
+                }
+                let (nextCount, countOverflow) = simulatedCount.addingReportingOverflow(1)
+                guard !countOverflow else { return nil }
+                simulatedCost = nextCost
+                simulatedCount = nextCount
+                costs.append(reserved)
+            }
+            let (nextOriginCount, originOverflow) = (record.origins[origin.rawValue] ?? 0)
+                .addingReportingOverflow(costs.count)
+            guard !originOverflow else { return nil }
+            record.count = simulatedCount
+            record.costMicros = simulatedCost
+            record.origins[origin.rawValue] = nextOriginCount
+            let reservations = costs.map {
+                Reservation(
+                    id: UUID(),
+                    day: today,
+                    costMicros: $0,
+                    originRawValue: origin.rawValue
+                )
+            }
+            let rolledOver = state.record.map { $0.day != today } ?? false
+
+            do {
+                try write(record)
+                state.record = record
+                state.availability = .available
+                if rolledOver { state.openReservations.removeAll() }
+                for reservation in reservations {
+                    state.openReservations[reservation.id] = reservation
+                }
+                return reservations
+            } catch {
+                state.availability = AIQuotaStore.availability(for: error)
+                return nil
+            }
+        }
+    }
+
+    /// Convenience for the legal tool path that must reserve two dispatches
+    /// together, with the same all-or-nothing guarantee.
+    func reserveTrackedPair(
+        _ origin: AIQuotaOrigin,
+        policy: AIQuotaPolicy,
+        firstCostMicros: Int64,
+        secondCostMicros: Int64,
+        at date: Date = Date()
+    ) -> (Reservation, Reservation)? {
+        guard let reservations = reserveTrackedDispatches(
+            origin,
+            policy: policy,
+            reservedCostsMicros: [firstCostMicros, secondCostMicros],
+            at: date
+        ), reservations.count == 2 else { return nil }
+        return (reservations[0], reservations[1])
+    }
+
+    /// Before a real dispatch, raise one tracked reservation to cover the
+    /// actual request input and output ceiling (for example M2 after evidence
+    /// or tool results were added). Never changes the call count; only the
+    /// money estimate is rechecked against the policy. Returns false without
+    /// mutating the reservation when the extra amount would exceed the cap.
+    @discardableResult
+    func ensureReservationCovers(
+        _ reservation: Reservation,
+        requiredCostMicros: Int64,
+        policy: AIQuotaPolicy,
+        at date: Date = Date()
+    ) -> Bool {
+        let required = max(0, requiredCostMicros)
+        return lock.withLock { state in
+            guard state.availability.isUsable,
+                  let open = state.openReservations[reservation.id],
+                  open == reservation else { return false }
+            guard required > open.costMicros else { return true }
+            let today = AIQuotaStore.dayKey(for: date, calendar: calendar)
+            guard today == open.day,
+                  var record = state.record,
+                  record.day == open.day else { return false }
+            let (delta, deltaOverflow) = required.subtractingReportingOverflow(open.costMicros)
+            guard !deltaOverflow else { return false }
+            let (nextCost, costOverflow) = record.costMicros.addingReportingOverflow(delta)
+            guard !costOverflow else { return false }
+            // The reservation already occupies one call slot; recheck only the
+            // money policy for the larger allowed cost.
+            guard !policy.blocks(count: max(0, record.count - 1), costMicros: nextCost) else {
+                return false
+            }
+            record.costMicros = nextCost
+            let updated = Reservation(
+                id: open.id,
+                day: open.day,
+                costMicros: required,
+                originRawValue: open.originRawValue
+            )
+            do {
+                try write(record)
+                state.record = record
+                state.openReservations[reservation.id] = updated
+                return true
+            } catch {
+                state.availability = AIQuotaStore.availability(for: error)
+                return false
+            }
+        }
+    }
+
+    /// Release a tracked reservation that was never dispatched. Only call this
+    /// before the transport is entered: a dispatched request keeps its count
+    /// and settles with `settle`, even when the outcome or cost is unknown.
+    /// The handle is consumed even when the day has rolled over or the store
+    /// is no longer usable, so a release can never be replayed.
+    @discardableResult
+    func releaseUnused(_ reservation: Reservation, at date: Date = Date()) -> Bool {
+        lock.withLock { state in
+            guard state.availability.isUsable,
+                  let open = state.openReservations[reservation.id],
+                  open == reservation else { return false }
+            state.openReservations.removeValue(forKey: reservation.id)
+            let today = AIQuotaStore.dayKey(for: date, calendar: calendar)
+            guard today == open.day,
+                  var record = state.record,
+                  record.day == open.day else { return false }
+            guard record.count > 0,
+                  record.costMicros >= open.costMicros,
+                  let originCount = record.origins[open.originRawValue],
+                  originCount > 0 else {
+                state.availability = .corrupt
+                return false
+            }
+            record.count -= 1
+            record.costMicros -= open.costMicros
+            if originCount == 1 {
+                record.origins.removeValue(forKey: open.originRawValue)
+            } else {
+                record.origins[open.originRawValue] = originCount - 1
+            }
+            do {
+                try write(record)
+                state.record = record
+                return true
+            } catch {
+                state.availability = AIQuotaStore.availability(for: error)
+                return false
+            }
+        }
+    }
+
+    private func openReservationCostMicros(for reservation: Reservation) -> Int64? {
+        lock.withLock { state in
+            guard let open = state.openReservations[reservation.id], open == reservation else {
+                return nil
+            }
+            return open.costMicros
         }
     }
 
@@ -239,17 +444,18 @@ final class AIQuotaStore: Sendable {
     ) -> Bool {
         lock.withLock { state in
             guard state.availability.isUsable,
-                  state.openReservations[reservation.id] == reservation else { return false }
+                  let open = state.openReservations[reservation.id],
+                  open == reservation else { return false }
             state.openReservations.removeValue(forKey: reservation.id)
             let today = AIQuotaStore.dayKey(for: date, calendar: calendar)
-            guard today == reservation.day, var record = state.record, record.day == reservation.day else {
+            guard today == open.day, var record = state.record, record.day == open.day else {
                 return false
             }
-            guard record.costMicros >= reservation.costMicros else {
+            guard record.costMicros >= open.costMicros else {
                 state.availability = .corrupt
                 return false
             }
-            let (nextCost, costOverflow) = (record.costMicros - reservation.costMicros)
+            let (nextCost, costOverflow) = (record.costMicros - open.costMicros)
                 .addingReportingOverflow(max(0, actualCostMicros))
             let (nextInput, inputOverflow) = record.inputTokens.addingReportingOverflow(max(0, inputTokens))
             let (nextOutput, outputOverflow) = record.outputTokens.addingReportingOverflow(max(0, outputTokens))
@@ -286,7 +492,7 @@ final class AIQuotaStore: Sendable {
             actual = AICostEstimator.costMicros(usage: usage, price: price)
             priced = true
         } else {
-            actual = reservation.costMicros
+            actual = openReservationCostMicros(for: reservation) ?? reservation.costMicros
             priced = false
         }
         return settle(

@@ -38,10 +38,42 @@ enum TopicFingerprint {
         ContentIdentity.digest("topic-v1\n" + normalized(title))
     }
 
+    /// A normalized text and its token set, computed once.
+    ///
+    /// `tokens` is the research identity set and is unchanged. `searchTokens`
+    /// drops closed-class Latin function words ("at", "the", "of"): they occur
+    /// in almost every English page, so counting them as topic evidence made a
+    /// mixed query such as "苹果 Apple at Work 活动" look relevant to any page
+    /// that happened to contain "at".
+    struct Prepared: Sendable, Equatable {
+        let normalized: String
+        let tokens: Set<String>
+        let searchTokens: Set<String>
+    }
+
+    static func prepare(_ text: String) -> Prepared {
+        let normalizedText = normalized(text)
+        let tokenSet = tokens(in: normalizedText)
+        let searchSet = tokenSet.filter { token in
+            guard token.hasPrefix("w:") else { return true }
+            return !searchStopWords.contains(String(token.dropFirst(2)))
+        }
+        return Prepared(
+            normalized: normalizedText,
+            tokens: tokenSet,
+            // A query made only of function words still has to match something.
+            searchTokens: searchSet.isEmpty ? tokenSet : searchSet
+        )
+    }
+
     /// CJK bigrams plus Latin/digit word tokens, compared with Jaccard.
     static func similarity(_ lhs: String, _ rhs: String) -> Double {
-        let left = tokens(in: normalized(lhs))
-        let right = tokens(in: normalized(rhs))
+        similarity(prepare(lhs), prepare(rhs))
+    }
+
+    static func similarity(_ lhs: Prepared, _ rhs: Prepared) -> Double {
+        let left = lhs.tokens
+        let right = rhs.tokens
         guard !left.isEmpty, !right.isEmpty else { return 0 }
         let intersection = left.intersection(right).count
         let union = left.union(right).count
@@ -55,11 +87,24 @@ enum TopicFingerprint {
     /// page about the story at all", which a long page should not be punished
     /// for.
     static func coverage(of topic: String, in text: String) -> Double {
-        let topicTokens = tokens(in: normalized(topic))
+        coverage(of: prepare(topic), in: prepare(text))
+    }
+
+    static func coverage(of topic: Prepared, in text: Prepared) -> Double {
+        let topicTokens = topic.tokens
         guard !topicTokens.isEmpty else { return 0 }
-        let textTokens = tokens(in: normalized(text))
-        guard !textTokens.isEmpty else { return 0 }
-        return Double(topicTokens.intersection(textTokens).count) / Double(topicTokens.count)
+        guard !text.tokens.isEmpty else { return 0 }
+        return Double(topicTokens.intersection(text.tokens).count) / Double(topicTokens.count)
+    }
+
+    /// `coverage(of:in:)` restricted to the query's content tokens. Used for
+    /// the quick-search web list, where a shared "at" or "the" is not evidence.
+    static func searchCoverage(of topic: Prepared, in text: Prepared) -> Double {
+        let topicTokens = topic.searchTokens
+        guard !topicTokens.isEmpty else { return 0 }
+        guard !text.tokens.isEmpty else { return 0 }
+        return Double(topicTokens.intersection(text.searchTokens).count)
+            / Double(topicTokens.count)
     }
 
     /// Whether a page is about `topic` for ordering purposes.
@@ -89,9 +134,55 @@ enum TopicFingerprint {
         return shared >= min(pageRelevanceMinSharedTokens, topicTokens.count)
     }
 
+    /// The same two-token floor as `isOnTopic`, but function words are not
+    /// evidence. This is the gate the automatic side window uses to decide
+    /// whether the collected evidence still has a gap: it must not spend a
+    /// dispatch because every English page contains "at".
+    static func isOnTopicForSearch(_ text: Prepared, topic: Prepared) -> Bool {
+        let topicTokens = topic.searchTokens
+        guard !topicTokens.isEmpty else { return false }
+        guard !text.tokens.isEmpty else { return false }
+        let shared = topicTokens.intersection(text.searchTokens).count
+        return shared >= min(pageRelevanceMinSharedTokens, topicTokens.count)
+    }
+
+    /// Stricter relevance for the quick-search web list.
+    ///
+    /// The two-token floor was measured for a *research* topic and is too
+    /// permissive for a short mixed query: a four-requirement query admitted a
+    /// page that shared only two generic tokens. Function words no longer count
+    /// (`searchTokens`), and beyond a short topic the required share grows with
+    /// the number of content tokens: at least a third of them, rounded up,
+    /// never below two and never above the token count. A two-token query still
+    /// needs both tokens; a six-token comparison still accepts a page about one
+    /// side, which is what a comparison is.
+    static func isSearchRelevant(_ text: Prepared, topic: Prepared) -> Bool {
+        let topicTokens = topic.searchTokens
+        guard !topicTokens.isEmpty else { return false }
+        guard !text.tokens.isEmpty else { return false }
+        let shared = topicTokens.intersection(text.searchTokens).count
+        return shared >= searchRequiredSharedTokens(for: topicTokens)
+    }
+
+    static func searchRequiredSharedTokens(for topicTokens: Set<String>) -> Int {
+        guard !topicTokens.isEmpty else { return 0 }
+        let share = Int((Double(topicTokens.count) / 3).rounded(.up))
+        return min(topicTokens.count, max(pageRelevanceMinSharedTokens, share))
+    }
+
     /// Shared tokens a page must have before it counts as on-topic. See
     /// `isOnTopic(_:topic:)` for how the number was measured.
     static let pageRelevanceMinSharedTokens = 2
+
+    /// Closed-class English words that carry no topic. Kept deliberately short:
+    /// dropping a content word ("new", "all", "work") would change what the
+    /// query asks for. CJK is untouched because bigram segmentation has no
+    /// reliable function-word list here.
+    private static let searchStopWords: Set<String> = [
+        "a", "an", "the", "and", "or", "of", "for", "with", "to", "in", "on",
+        "at", "by", "from", "as", "is", "are", "was", "were", "be", "it",
+        "its", "this", "that", "these", "those", "vs", "versus", "via", "about",
+    ]
 
     /// Fuzzy duplicate policy for automatically-created records only.
     static func shouldFuzzyMerge(

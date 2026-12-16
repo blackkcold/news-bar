@@ -45,7 +45,9 @@ enum AIChatClientFactory {
         disableDeepSeekThinking: Bool = false,
         thinking: AIThinkingLevel? = nil,
         timeout: TimeInterval = 60,
-        quota: AIChatQuota? = nil
+        quota: AIChatQuota? = nil,
+        allowsHiddenRetry: Bool = true,
+        authorizeBeforeDispatch: (@Sendable () async throws -> Void)? = nil
     ) -> HTTPAIChatClient {
         HTTPAIChatClient(
             connection: connection,
@@ -54,7 +56,9 @@ enum AIChatClientFactory {
             disableDeepSeekThinking: disableDeepSeekThinking,
             thinking: thinking,
             timeout: timeout,
-            quota: quota ?? .tracked(origin: origin, policy: policy, price: price)
+            quota: quota ?? .tracked(origin: origin, policy: policy, price: price),
+            allowsHiddenRetry: allowsHiddenRetry,
+            authorizeBeforeDispatch: authorizeBeforeDispatch
         )
     }
 }

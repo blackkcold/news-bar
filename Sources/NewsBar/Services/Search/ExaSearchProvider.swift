@@ -77,8 +77,16 @@ struct ExaSearchProvider: SearchProvider {
     }
 
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        if let permit = SearchDispatchContext.permit {
+            try await permit.validateBeforeTransport()
+        }
+        var outbound = request
+        outbound.cachePolicy = .reloadIgnoringLocalCacheData
+        outbound.httpShouldHandleCookies = false
         do {
-            return try await transport(request)
+            return try await transport(outbound)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw SearchHTTPMapping.map(error)
         }

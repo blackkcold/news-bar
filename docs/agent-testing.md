@@ -6,9 +6,10 @@
 
 ```bash
 bash scripts/agent-test.sh --tier headless   # 默认；不开窗口
+bash scripts/agent-test.sh --tier search     # 阅读搜索全套：QuickSearch/ReaderAutoSearch/ReaderSearch 类族、侧栏渲染与输入框
 bash scripts/agent-test.sh --tier render     # 离屏快照
 bash scripts/agent-test.sh --tier launch     # 同步入口 / 主 actor 探针
-bash scripts/agent-test.sh --tier all        # 全量 swift test + render + launch
+bash scripts/agent-test.sh --tier all        # 一次完整 swift test + headless CLI + render-reader + launch-probe
 bash scripts/agent-test.sh --tier all --json # 机器可读报告
 ```
 
@@ -19,11 +20,35 @@ bash scripts/agent-test.sh --tier all --json # 机器可读报告
 | 层 | 内容 | 是否开窗口 | 是否碰运行实例 |
 |---|---|---|---|
 | `headless` | `AgentHeadlessTests`、评论解析/缓存/控制器、Feed 过滤；`NewsBarAgent check / store-summary / doctor / reader-tabs`；`newsbarctl recommend summary` 契约检查 | 否 | 否 |
+| `search` | 单一筛选入口覆盖 `QuickSearch`、`ReaderAutoSearch`、`ReaderSearch` 类族（Rows/Feedback/RunOnly/Delivery/Adapter/Harness/Probe 等）、`ReaderAuxiliaryRailRenderingTests` 与原搜索提供商测试；直接由 `swift test` 构建，无前置 `swift build` | 仅离屏，不 makeKey | 否 |
 | `render` | `FollowingReaderRenderingTests`、`WeiboMonitorRenderingTests` 的离屏快照；`render-reader` 三张 | 仅离屏，不 makeKey | 否 |
 | `launch` | `--launch-probe`：进入 AppKit run loop，并断言主 actor 任务能执行 | 不显示窗口，`.prohibited` | 否 |
-| `all` | 完整 `swift test` + headless + render + launch | 仅离屏 | 否 |
+| `all` | 完整 `swift test` 仅执行一次（不再重跑 search/headless/render 的筛选 XCTest）；headless CLI、`render-reader` 与 `launch-probe` 真实验证全部保留 | 仅离屏 | 否 |
 
 `NEWSBAR_TEST_HEADLESS=1` 会跳过唯一需要 key window 的 AX 树测试，避免抢焦点。`launch` 是 v3.4.0 主 actor 饿死事故的回归门禁：v3.4.0 的 async 入口会让探针只写出 `enteredRun`、缺少 `mainActorTask`，45 秒后超时失败。
+
+筛选式测试必须有非零 XCTest 执行数，空匹配按失败处理（兼容 `Executed 1 test` 与 `Executed N tests` 两种摘要）；脚本构建步骤失败后会停止后续步骤，禁止拿过期二进制继续跑出连锁失败。每次运行使用唯一日志目录；`--json` 模式下进度与失败尾部输出到 stderr，stdout 只写最后单个可解析 JSON。
+
+**编译不等于运行。** 改动合并后开发阶段以一次 `swift build --disable-automatic-resolution --build-tests` 作为编译/测试目标检查为准；它不执行任何测试。需要时再显式运行对应 `--tier` 或单条 `swift test --filter`，不要为“确认编译”重复跑筛选组或全量。编译通过不能代替 `search`，也不能证明候选词窗口、点击手感或真实模型回答的质量。
+
+## AI Core 接入与三种模式
+
+NewsBar 通过可选的嵌入式 `AICoreSearch` SwiftPM 模块接入 AI Core；该模块由宿主注入检索、模型、策略与最终校验端口，不是独立 HTTP API，也不需要 Python 服务或常驻进程。清单明确区分三种互斥模式：
+
+- **默认（已发布依赖）**：未设置本地路径和 legacy 开关时，使用公开的 AI Core `v1.2.0` 精确依赖（`Package.resolved` 锁定 `adabe57b43bf5a51ee5eeb1c8cdaef9bae700440`）与 Sparkle `2.10.1`，定义 `NEWSBAR_AI_CORE`，启用单一模型循环及真实 H2 阶段。
+- **本机开发路径**：显式设置非空 `NEWSBAR_AI_CORE_PATH`（路径或相对路径，不要把绝对个人路径写入仓库或文档）且目录含 `Package.swift` 时，接入本地 `AICoreSearch`，仍编译 `NEWSBAR_AI_CORE`；无效路径会使清单明确失败。
+- **内置模式**：仅在 `NEWSBAR_AI_CORE_LEGACY=1` 时移除 AI Core 依赖并编译 `NEWSBAR_AI_CORE_LEGACY` 内置路径。该开关与 `NEWSBAR_AI_CORE_PATH` 同时使用、取 `0`/`1` 以外的值或路径无效都会明确失败，不会静默回退。`NEWSBAR_AI_CORE` 与 `NEWSBAR_AI_CORE_LEGACY` 始终互斥，并同时作用于已接入的 app/test target。
+
+## 阅读侧窗搜索与摘要
+
+- `⌘K` 先查本机的新闻、阅读历史、AI 搜索档案与研究；返回或点击箭头提交，只有明确允许联网后才补充网页。方向键选中结果后按 Return 打开该条目，搜索与解读共用一个入口。
+- 网页先按主题筛选再读取正文；有原文支持且能补充问题与首条标题之外的信息时才显示摘要，并可在展开后核对引文与来源。没有新增信息时保留结果列表；数字口径或单位不一致时不直接替换查询中的数字。
+- 摘要失败后的手动重试只复用本次冻结的正文快照，不重新搜索、读页或调用工具；取消、撤权、离线、私密切换或关闭侧窗会立即失效旧快照与本次运行的内存检索/读页缓存。
+- 侧窗明确区分无网页、无相关网页、搜索/读页超时、正文过短、超出时间窗、主题不符、依据不足，以及导航或未配置 AI 等结束原因；超时、故障和额度不足不混称“没有结果”。原生搜索结果与 450pt 默认成功态的首屏文字布局由离屏宿主与原生 SwiftUI `Text.LayoutKey`/滚动视口测试校验。
+
+## 本轮发布验证与边界
+
+当前 v3.14.0 发布准备步骤只运行了必要的增量验证：正式锁文件下过滤运行 H2 适配器冻结重试、推荐指南诊断、阅读模式脚本资源与进程语言测试（14 tests / 0 failures）；`swift package resolve` 正式生成并核对 `Package.resolved`；`swift package dump-package` 验证默认/本机/legacy 三模式及冲突、无效值失败；以及元数据解析、`bash -n scripts/agent-test.sh` 和 `git diff --check`。完整测试套件交由仓库 CI；签名、打包、appcast、差分安装与真实联网模型/搜索不在此步骤范围内。测试只使用离线 mock 夹具，不代表真实模型正确率或真实系统输入法/材质效果。
 
 ## Agent CLI
 
@@ -78,7 +103,9 @@ v3.4.2 起 agent 命令由独立可执行文件 `NewsBarAgent` 提供；App 入�
 - 真实微博网络与登录态下的评论刷新（自动化只走 fixture / 缓存副本）。
 - VoiceOver 激活与真实窗口的键位手感。
 
-自动证据覆盖：解析结果、runs 与空白、缓存兼容、controller 的 pending/分页、Feed 过滤、三套主题与两种宽度的离屏渲染、store 只读一致性。
+自动证据覆盖：解析结果、runs 与空白、缓存兼容、controller 的 pending/分页、Feed 过滤、三套主题与两种宽度的离屏渲染、store 只读一致性，以及阅读侧窗搜索的输入/提交/重试、H2 冻结投递、结果投影与首屏布局。
+
+以下能力仍需单独验证，不能由离线测试替代：真实模型回答质量、真实联网搜索与配额、真实系统输入法候选窗、VoiceOver 播报、真实窗口材质/对比度，以及打包后的签名、appcast 与差分更新链路。
 
 ## Fixture
 

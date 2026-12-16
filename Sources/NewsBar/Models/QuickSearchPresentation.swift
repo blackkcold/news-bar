@@ -97,8 +97,20 @@ enum QuickSearchDateFilter: Hashable, Sendable {
 struct QuickSearchRowEntry: Identifiable, Sendable {
     let result: QuickSearchResult
     var duplicates: [QuickSearchResult]
+    /// Stable row/action ID. Local snapshot rows default to their action ID;
+    /// the projected list normalizes allowed article rows to the canonical
+    /// article ID while merged web rows keep their original local action ID.
+    let id: String
 
-    var id: String { result.id }
+    init(
+        result: QuickSearchResult,
+        duplicates: [QuickSearchResult],
+        id: String? = nil
+    ) {
+        self.result = result
+        self.duplicates = duplicates
+        self.id = id ?? result.id
+    }
 }
 
 /// The single filtered/sorted/merged view of the local results. Rebuilt only
@@ -116,6 +128,16 @@ struct QuickSearchPresentationSnapshot: Sendable {
     var sourceCounts: [QuickSearchResultSource: Int] = [:]
     var hasKnownDates = false
     var hasKnownReadState = false
+
+    /// Rows the list actually shows as primary results. Research rows are
+    /// split out of `primaryRows`, so they are added back for the header count.
+    var visiblePrimaryCount: Int {
+        primaryRows.count + researchResults.count
+    }
+
+    var visiblePartialCount: Int {
+        partialRows.count
+    }
 
     var hasVisibleMatches: Bool {
         !primaryRows.isEmpty || !partialRows.isEmpty || !researchResults.isEmpty

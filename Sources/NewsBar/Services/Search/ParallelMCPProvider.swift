@@ -103,10 +103,18 @@ struct ParallelMCPClient: Sendable {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        if let permit = SearchDispatchContext.permit {
+            try await permit.validateBeforeTransport()
+        }
+        var outbound = request
+        outbound.cachePolicy = .reloadIgnoringLocalCacheData
+        outbound.httpShouldHandleCookies = false
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await transport(request)
+            (data, response) = try await transport(outbound)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw SearchHTTPMapping.map(error)
         }

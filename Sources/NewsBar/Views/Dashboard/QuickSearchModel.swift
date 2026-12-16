@@ -25,6 +25,23 @@ enum QuickSearchResult: Identifiable, Sendable {
     }
 }
 
+private enum QuickSearchLimits {
+    static let news = 30
+    static let history = 30
+    static let archive = 30
+    static let workspace = 8
+    static let partial = 20
+
+    static func limit(for source: QuickSearchResultSource) -> Int {
+        switch source {
+        case .news: return news
+        case .readerHistory: return history
+        case .archive: return archive
+        case .workspace: return workspace
+        }
+    }
+}
+
 /// Local-first quick search for the reader rail.
 ///
 /// The visible list is ordered by match quality, not by source: an exact title
@@ -53,6 +70,13 @@ final class QuickSearchModel {
 
     private(set) var localCoverage = QuickSearchCoverage()
     private(set) var localPresentations: [String: QuickSearchResultPresentation] = [:]
+    /// The query the current `localResults` snapshot really belongs to. A large
+    /// corpus is scored off the main actor, so while typing the previous rows
+    /// may still be in memory; the view must not present them as the new query.
+    private(set) var publishedLocalQuery = ""
+    /// True only while an off-main build for a *new* query is running. A
+    /// same-query refresh keeps its rows visible instead of blinking.
+    private(set) var isLocalBuildPending = false
     private(set) var webCandidates: [QuickSearchWebCandidate] = []
     private(set) var webCoverage = QuickSearchWebCoverage()
     /// Original fetch time from the router. A cache hit keeps its old value.
@@ -62,18 +86,17 @@ final class QuickSearchModel {
     var webRecency: SearchRecency = .month
 
     private var webGeneration = 0
+    /// A local search build that is currently running off the main actor. Only
+    /// the newest one may publish; the others are cancelled and dropped by the
+    /// generation guard.
+    @ObservationIgnored private var localBuildTask: Task<Void, Never>?
     /// Bumped for every local search build. A build may only publish its rows
     /// while this value and the query token are still current, so a stale
     /// corpus or an older query can never overwrite a newer snapshot.
     private var localCorpusGeneration = 0
 
-    private static let newsLimit = 30
-    private static let historyLimit = 30
-    private static let archiveLimit = 30
-    private static let workspaceLimit = 8
-    private static let partialLimit = 20
 
-    private struct Candidate {
+    private struct Candidate: Sendable {
         let result: QuickSearchResult
         let match: QuickSearchMatch
         let presentation: QuickSearchResultPresentation
@@ -82,6 +105,33 @@ final class QuickSearchModel {
         /// source caps, not for every match.
         let snippetSource: String?
     }
+
+    /// Everything the pure local build needs. Every field is a value type and
+    /// `Sendable`, so a large corpus can be scored on a detached task without
+    /// capturing the observable model.
+    private struct LocalSearchInputs: Sendable {
+        let query: String
+        let parsed: QuickSearchText.Query
+        let newsItems: [NewsItem]
+        let readingHistory: [ReaderHistoryEntry]
+        let archiveEntries: [AISearchArchiveEntry]
+        let workspaceResults: [WorkspaceSearchResult]
+        let workspaceMetadata: [String: WorkspaceSearchResultMetadata]
+        let workspacePartialResults: [WorkspaceSearchResult]
+        let workspaceTruncated: Bool
+    }
+
+    private struct LocalSearchBuild: Sendable {
+        let results: [QuickSearchResult]
+        let partialResults: [QuickSearchResult]
+        let presentations: [String: QuickSearchResultPresentation]
+        let coverage: QuickSearchCoverage
+    }
+
+    /// A corpus this large is scored off the main actor. Below it the build is
+    /// already a few milliseconds and stays synchronous, which keeps the first
+    /// paint and the small-corpus tests byte-identical.
+    private static let offMainDocumentThreshold = 160
 
     // MARK: - Local
 
@@ -108,36 +158,125 @@ final class QuickSearchModel {
 
         localCorpusGeneration &+= 1
         let generation = localCorpusGeneration
-        let queryToken = QuickSearchText.normalized(query)
+        localBuildTask?.cancel()
+        localBuildTask = nil
 
+        // `makeQuery` normalizes the raw text itself, so its result supplies
+        // the query token as well; folding the same input twice per keystroke
+        // (a full width/case/diacritic pass) is avoided.
         let parsed = QuickSearchText.makeQuery(query)
+        let queryToken = parsed.normalized
         guard !parsed.isEmpty else {
             resetLocalResults()
             return
         }
+        // Only a different query hides the current snapshot. A corpus refresh
+        // for the same query keeps its rows while the new build runs.
+        if QuickSearchText.normalized(publishedLocalQuery) != queryToken {
+            isLocalBuildPending = true
+        }
 
-        let readURLs = Set(readingHistory.map { ContentIdentity.canonicalURL($0.canonicalURL) })
+        let inputs = LocalSearchInputs(
+            query: query,
+            parsed: parsed,
+            newsItems: newsItems,
+            readingHistory: readingHistory,
+            archiveEntries: archiveEntries,
+            workspaceResults: workspaceResults,
+            workspaceMetadata: workspaceMetadata,
+            workspacePartialResults: workspacePartialResults,
+            workspaceTruncated: workspaceTruncated
+        )
+
+        let documentCount = newsItems.count + readingHistory.count + archiveEntries.count
+        guard documentCount >= Self.offMainDocumentThreshold else {
+            guard let build = Self.buildLocalSearch(inputs, shouldStop: { false }) else { return }
+            publishLocalBuild(build, generation: generation, queryToken: queryToken)
+            return
+        }
+
+        // A large corpus is scored off the main actor so typing never waits for
+        // thousands of normalizations. `publishLocalBuild` re-checks the
+        // generation and the query token, so an overtaken build publishes
+        // nothing. The cancellation handler cancels the detached work itself,
+        // not just the waiting task, so a superseded keystroke stops the loop
+        // between candidates instead of finishing a corpus nobody will see.
+        localBuildTask = Task { [weak self] in
+            // A build that was already superseded before it reached the main
+            // actor must not start a detached worker at all.
+            guard !Task.isCancelled else { return }
+            let work = Task.detached(priority: .userInitiated) {
+                Self.buildLocalSearch(inputs, shouldStop: { Task.isCancelled })
+            }
+            let build = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            guard let self, !Task.isCancelled, let build else { return }
+            self.publishLocalBuild(build, generation: generation, queryToken: queryToken)
+        }
+    }
+
+    private func publishLocalBuild(
+        _ build: LocalSearchBuild,
+        generation: Int,
+        queryToken: String
+    ) {
+        // Query + corpus generation guard. An overtaken build publishes nothing
+        // and leaves the newer rows in place.
+        guard generation == localCorpusGeneration,
+              QuickSearchText.normalized(query) == queryToken else { return }
+        localBuildTask = nil
+        localResults = build.results
+        localPartialResults = build.partialResults
+        localPresentations = build.presentations
+        localCoverage = build.coverage
+        publishedLocalQuery = query
+        isLocalBuildPending = false
+        rebuildPresentation()
+    }
+
+    /// Pure, nonisolated build. It reads no model state and touches no UI: the
+    /// caller publishes the returned snapshot only if it is still current.
+    private nonisolated static func buildLocalSearch(
+        _ inputs: LocalSearchInputs,
+        shouldStop: () -> Bool
+    ) -> LocalSearchBuild? {
+        let parsed = inputs.parsed
+        // Read state for a feed row needs history's canonical URLs. It is built
+        // only when there is a news row to mark, and entry by entry so a
+        // superseded build stops here instead of parsing the whole history
+        // table before the first check.
+        var readURLs: Set<String> = []
+        if !inputs.newsItems.isEmpty {
+            readURLs.reserveCapacity(inputs.readingHistory.count)
+            for entry in inputs.readingHistory {
+                if shouldStop() { return nil }
+                readURLs.insert(ContentIdentity.canonicalURL(entry.canonicalURL))
+            }
+        }
         var newsCandidates: [Candidate] = []
         var historyCandidates: [Candidate] = []
         var archiveCandidates: [Candidate] = []
         var workspaceCandidates: [Candidate] = []
 
-        for item in newsItems {
+        for item in inputs.newsItems {
+            if shouldStop() { return nil }
             let destination = item.readerURL ?? item.url
-            let canonical = ContentIdentity.canonicalURL(destination)
             let excerpt = item.excerpt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let bodyText = [
                 excerpt,
                 item.source.displayName,
                 item.url,
             ].filter { !$0.isEmpty }.joined(separator: "\n")
-            guard let score = QuickSearchScoring.score(
-                query: parsed,
+            let document = QuickSearchText.PreparedDocument(
                 title: item.displayTitle,
                 aliases: [item.title, item.translatedTitle ?? ""].filter { !$0.isEmpty },
                 body: bodyText,
                 url: destination
-            ) else { continue }
+            )
+            guard let score = QuickSearchScoring.score(query: parsed, document: document) else { continue }
             let match = Self.match(
                 quality: score.quality,
                 score: score.score,
@@ -145,6 +284,9 @@ final class QuickSearchModel {
                 termCount: score.termCount
             )
 
+            // Canonicalization is a URL parse; a row that does not match never
+            // needs it on the typing path.
+            let canonical = ContentIdentity.canonicalURL(destination)
             let isRead: Bool? = canonical.isEmpty ? nil : readURLs.contains(canonical)
             newsCandidates.append(Candidate(
                 result: .news(item),
@@ -169,20 +311,18 @@ final class QuickSearchModel {
             ))
         }
 
-        for entry in readingHistory {
-            let canonical = ContentIdentity.canonicalURL(entry.canonicalURL.isEmpty ? entry.url : entry.canonicalURL)
-            guard let score = QuickSearchScoring.score(
-                query: parsed,
-                title: entry.title,
-                body: "",
-                url: entry.url
-            ) else { continue }
+        for entry in inputs.readingHistory {
+            if shouldStop() { return nil }
+            let document = QuickSearchText.PreparedDocument(title: entry.title, body: "", url: entry.url)
+            guard let score = QuickSearchScoring.score(query: parsed, document: document) else { continue }
             let match = Self.match(
                 quality: score.quality,
                 score: score.score,
                 matchedTerms: score.matchedTermCount,
                 termCount: score.termCount
             )
+            // Parsed only for a history row that survives the score.
+            let canonical = ContentIdentity.canonicalURL(entry.canonicalURL.isEmpty ? entry.url : entry.canonicalURL)
             historyCandidates.append(Candidate(
                 result: .readerHistory(entry),
                 match: match,
@@ -205,7 +345,8 @@ final class QuickSearchModel {
             ))
         }
 
-        for entry in archiveEntries {
+        for entry in inputs.archiveEntries {
+            if shouldStop() { return nil }
             var bodyParts = [entry.answer.oneLine]
             // Only a reader-web answer stores its Q&A body in the archive.
             // Selection lookups may quote a private page, so their body is not
@@ -217,13 +358,13 @@ final class QuickSearchModel {
                 bodyParts.append(contentsOf: entry.answer.sources.map(\.title))
             }
             let body = bodyParts.filter { !$0.isEmpty }.joined(separator: "\n")
-            guard let score = QuickSearchScoring.score(
-                query: parsed,
+            let document = QuickSearchText.PreparedDocument(
                 title: entry.query,
                 aliases: [entry.pageTitle ?? ""].filter { !$0.isEmpty },
                 body: body,
                 url: entry.pageURL
-            ) else { continue }
+            )
+            guard let score = QuickSearchScoring.score(query: parsed, document: document) else { continue }
             let match = Self.match(
                 quality: score.quality,
                 score: score.score,
@@ -252,8 +393,8 @@ final class QuickSearchModel {
             ))
         }
 
-        for result in workspaceResults {
-            let metadata = workspaceMetadata[result.id]
+        for result in inputs.workspaceResults {
+            let metadata = inputs.workspaceMetadata[result.id]
             let quality = metadata?.quality ?? .allTerms
             let snippet = metadata?.snippet ?? Self.workspaceSnippet(result)
             let identity = metadata?.identityKey ?? Self.workspaceIdentity(result)
@@ -284,8 +425,8 @@ final class QuickSearchModel {
             ))
         }
 
-        for result in workspacePartialResults {
-            let metadata = workspaceMetadata[result.id]
+        for result in inputs.workspacePartialResults {
+            let metadata = inputs.workspaceMetadata[result.id]
             let snippet = metadata?.snippet ?? Self.workspaceSnippet(result)
             let match = QuickSearchMatch(
                 quality: .partial,
@@ -344,7 +485,7 @@ final class QuickSearchModel {
         for candidate in sorted {
             let id = candidate.result.id
             guard seenResultIDs.insert(id).inserted else { continue }
-            let limit = Self.limit(for: candidate.presentation.source)
+            let limit = QuickSearchLimits.limit(for: candidate.presentation.source)
             let count = shown[candidate.presentation.source, default: 0]
             if count >= limit {
                 truncated = true
@@ -379,7 +520,7 @@ final class QuickSearchModel {
         var partial: [QuickSearchResult] = []
         var partialPresentations: [String: QuickSearchResultPresentation] = [:]
         for candidate in partialSorted {
-            guard partial.count < Self.partialLimit else { break }
+            guard partial.count < QuickSearchLimits.partial else { break }
             let id = candidate.result.id
             guard seenResultIDs.contains(id) == false else { continue }
             partial.append(candidate.result)
@@ -392,40 +533,46 @@ final class QuickSearchModel {
             }
         }
 
-        // Query + corpus generation guard. Matching is synchronous today, so
-        // this is always current; it is the contract any off-main build must
-        // satisfy before publishing. An overtaken build simply publishes
-        // nothing and leaves the newer rows in place.
-        guard generation == localCorpusGeneration,
-              QuickSearchText.normalized(self.query) == queryToken else { return }
-
-        localResults = primary.map(\.result)
-        localPartialResults = partial
-        localPresentations = Dictionary(
-            uniqueKeysWithValues: primary.map { ($0.result.id, $0.presentation) }
-                + partialPresentations.map { ($0.key, $0.value) }
+        return LocalSearchBuild(
+            results: primary.map(\.result),
+            partialResults: partial,
+            presentations: Dictionary(
+                uniqueKeysWithValues: primary.map { ($0.result.id, $0.presentation) }
+                    + partialPresentations.map { ($0.key, $0.value) }
+            ),
+            coverage: QuickSearchCoverage(
+                totalBySource: [
+                    .news: newsCandidates.count,
+                    .readerHistory: historyCandidates.count,
+                    .archive: archiveCandidates.count,
+                    .workspace: workspaceCandidates.count,
+                ],
+                shownBySource: shown,
+                truncated: truncated,
+                workspaceTruncated: inputs.workspaceTruncated,
+                partialMatchCount: partialSorted.count
+            )
         )
-        localCoverage = QuickSearchCoverage(
-            totalBySource: [
-                .news: newsCandidates.count,
-                .readerHistory: historyCandidates.count,
-                .archive: archiveCandidates.count,
-                .workspace: workspaceCandidates.count,
-            ],
-            shownBySource: shown,
-            truncated: truncated,
-            workspaceTruncated: workspaceTruncated,
-            partialMatchCount: partialSorted.count
-        )
-        rebuildPresentation()
     }
 
     private func resetLocalResults() {
+        localBuildTask?.cancel()
+        localBuildTask = nil
         localResults = []
         localPartialResults = []
         localPresentations = [:]
         localCoverage = QuickSearchCoverage()
+        publishedLocalQuery = query
+        isLocalBuildPending = false
         rebuildPresentation()
+    }
+
+    /// True when the rows and counts on screen were built for the query
+    /// currently in the field. The view gates rows, counts and keyboard
+    /// navigation on this so an older query's snapshot is never presented as
+    /// the newest query while a large corpus is still being scored.
+    var localSnapshotIsCurrent: Bool {
+        QuickSearchText.normalized(publishedLocalQuery) == QuickSearchText.normalized(query)
     }
 
     // MARK: - Presentation snapshot
@@ -483,8 +630,18 @@ final class QuickSearchModel {
     /// local search and by every filter setter; nothing else filters or merges.
     private func rebuildPresentation(now: Date = Date()) {
         let allResults = localResults + localPartialResults
-        let knownDates = allResults.contains { presentation(for: $0)?.publishedAt != nil }
-        let knownReadStates = allResults.contains { presentation(for: $0)?.isRead != nil }
+        // One pass over the whole result list: source counts, and whether any
+        // row carries a date or a read state. The previous form walked the same
+        // list twice more with two early-exiting `contains` probes.
+        var counts: [QuickSearchResultSource: Int] = [:]
+        var knownDates = false
+        var knownReadStates = false
+        for result in allResults {
+            guard let item = presentation(for: result) else { continue }
+            counts[item.source, default: 0] += 1
+            if item.publishedAt != nil { knownDates = true }
+            if item.isRead != nil { knownReadStates = true }
+        }
 
         var effectiveDate = dateFilter
         if effectiveDate != .all, !knownDates {
@@ -502,12 +659,6 @@ final class QuickSearchModel {
 
         let primaryRows = sortRows(merge(primaryBase))
         let partialRows = sortRows(merge(filteredPartial))
-
-        var counts: [QuickSearchResultSource: Int] = [:]
-        for result in allResults {
-            guard let item = presentation(for: result) else { continue }
-            counts[item.source, default: 0] += 1
-        }
 
         localSnapshot = QuickSearchPresentationSnapshot(
             primaryRows: primaryRows,
@@ -558,14 +709,16 @@ final class QuickSearchModel {
     }
 
     private func merge(_ results: [QuickSearchResult]) -> [QuickSearchRowEntry] {
-        let visibleIDs = Set(results.map(\.id))
         var ownerIndex: [String: Int] = [:]
         var rows: [QuickSearchRowEntry] = []
 
         for result in results {
-            if let owner = duplicateOwnerID(for: result),
-               visibleIDs.contains(owner) || ownerIndex[owner] != nil,
-               let index = ownerIndex[owner] {
+            let ownerID = duplicateOwnerID(for: result)
+            // The owner index already answers both questions the old condition
+            // asked (does this list contain the owner, and where is it): every
+            // result seen so far was inserted, and a visible owner was either
+            // appended or claimed by its first visible duplicate.
+            if let ownerID, let index = ownerIndex[ownerID] {
                 rows[index].duplicates.append(result)
                 ownerIndex[result.id] = index
                 continue
@@ -576,8 +729,8 @@ final class QuickSearchModel {
             ownerIndex[result.id] = index
             // The owner can be filtered out while its duplicate still matches.
             // The first visible duplicate then becomes the row's action owner.
-            if let owner = duplicateOwnerID(for: result), ownerIndex[owner] == nil {
-                ownerIndex[owner] = index
+            if let ownerID, ownerIndex[ownerID] == nil {
+                ownerIndex[ownerID] = index
             }
         }
         return rows
@@ -590,18 +743,10 @@ final class QuickSearchModel {
         return workspace
     }
 
-    private static func limit(for source: QuickSearchResultSource) -> Int {
-        switch source {
-        case .news: return newsLimit
-        case .readerHistory: return historyLimit
-        case .archive: return archiveLimit
-        case .workspace: return workspaceLimit
-        }
-    }
 
     /// Bridges the Core no-snippet score to the app's display match. The
     /// excerpt is filled in later, only for rows that actually publish.
-    private static func match(
+    private nonisolated static func match(
         quality: QuickSearchMatchQuality,
         score: Double,
         matchedTerms: Int,
@@ -616,7 +761,7 @@ final class QuickSearchModel {
         )
     }
 
-    private static func rankOrder(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+    private nonisolated static func rankOrder(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
         if lhs.match.quality != rhs.match.quality {
             return lhs.match.quality > rhs.match.quality
         }
@@ -893,7 +1038,7 @@ final class QuickSearchModel {
 
     // MARK: - Presentation fallbacks
 
-    private static func workspaceSnippet(_ result: WorkspaceSearchResult) -> String {
+    private nonisolated static func workspaceSnippet(_ result: WorkspaceSearchResult) -> String {
         switch result {
         case .subject(_, _, let snippet, _): return snippet
         case .report(_, _, _, let snippet, _): return snippet
@@ -902,7 +1047,7 @@ final class QuickSearchModel {
         }
     }
 
-    private static func workspaceSourceName(_ result: WorkspaceSearchResult) -> String {
+    private nonisolated static func workspaceSourceName(_ result: WorkspaceSearchResult) -> String {
         switch result {
         case .subject: return ""
         case .report: return "workspace.result.report".localized
@@ -912,7 +1057,7 @@ final class QuickSearchModel {
         }
     }
 
-    private static func workspaceDate(_ result: WorkspaceSearchResult) -> Date? {
+    private nonisolated static func workspaceDate(_ result: WorkspaceSearchResult) -> Date? {
         switch result {
         case .subject: return nil
         case .report(_, _, _, _, let generatedAt): return generatedAt
@@ -921,7 +1066,7 @@ final class QuickSearchModel {
         }
     }
 
-    private static func workspaceIdentity(_ result: WorkspaceSearchResult) -> String? {
+    private nonisolated static func workspaceIdentity(_ result: WorkspaceSearchResult) -> String? {
         switch result {
         case .subject: return nil
         case .report(_, let recordID, _, _, _): return "report:\(recordID)"

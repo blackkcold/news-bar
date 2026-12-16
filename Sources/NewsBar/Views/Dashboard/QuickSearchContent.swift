@@ -68,7 +68,7 @@ enum QuickSearchAccessibilityLabels {
 /// Internal fallback only. The reader never asks the user to pick a mode on the
 /// first screen; setting this variable renders the pre-unification surface tabs
 /// for diagnosis. It is deliberately not exposed in Settings.
-private enum QuickSearchRouting {
+enum QuickSearchRouting {
     static var usesLegacySurfaces: Bool {
         ProcessInfo.processInfo.environment["NEWSBAR_QUICK_SEARCH_LEGACY"] == "1"
     }
@@ -87,13 +87,6 @@ private enum QuickSearchBadgeTone {
     case warning
 }
 
-private struct QuickSearchBadge: Identifiable {
-    let text: String
-    let tone: QuickSearchBadgeTone
-
-    var id: String { text }
-}
-
 /// Search content for the reader auxiliary rail. It owns no outer chrome:
 /// the rail supplies the width, material, padding and the close control, so
 /// the AI surface cannot end up inside a second floating panel.
@@ -107,6 +100,12 @@ struct QuickSearchContent: View {
     let language: AppLanguage
     @Binding var surface: QuickSearchSurface
     @Binding var selectedArchiveEntry: AISearchArchiveEntry?
+    /// Automatic side-window session. Tab-scoped by the reader so closing the
+    /// rail does not lose first-batch candidates or a finished summary.
+    var autoSearch: ReaderAutoSearchSessionModel = ReaderAutoSearchSessionModel()
+    /// The article is private (private reader session or private reading).
+    /// The session is cancelled and cannot dispatch while this is true.
+    var isPrivateContext = false
     /// The rail sets this false while the overview tab is showing. Only the
     /// visible tab may take first responder.
     var isActive = true
@@ -123,6 +122,19 @@ struct QuickSearchContent: View {
     /// close action; the default keeps the standalone preview harmless.
     var onCloseSurface: () -> Void = {}
 
+    /// The rail's header "More" menu raises this counter. Archive state stays
+    /// inside the search surface, so the rail does not need to own it.
+    var archiveRequest = 0
+    /// The rail owns the transient return-to-summary affordance. The search
+    /// surface reports when a new answer arrived while the reader is scrolled
+    /// away, and the rail raises `returnToSummaryRequest` when it is tapped.
+    var onSummaryReadyChange: (Bool) -> Void = { _ in }
+    var returnToSummaryRequest = 0
+    /// The rail swaps to the 96pt single-layer search chrome only while the
+    /// search surface is showing its normal page. Archive replay/browser,
+    /// the AI layer and legacy surfaces report false and keep the old layout.
+    var onSearchPageChange: (Bool) -> Void = { _ in }
+
     @State private var webGateway = ManualSearchGateway()
     @State private var workspaceSearch = WorkspaceSearchService()
     private var researchReadingEnabled: Bool { settings.researchReadingEnabled }
@@ -133,14 +145,43 @@ struct QuickSearchContent: View {
     @State private var showAllPrimary = false
     @State private var showPartial = false
     @State private var showResearchDisclosure = false
+    /// Only an explicit ↑/↓ selection arms Return to open a row. A plain
+    /// Return with no arrow selection submits the unified search.
+    @State private var keyboardSelectionActive = false
+    @State private var showAllWeb = false
+    /// The insight starts collapsed to one or two sentences. Quotes are an
+    /// explicit, in-place disclosure, never a second card.
+    @State private var insightExpanded = false
     @State private var selectedID: String?
+    @FocusState private var focusedRowID: String?
     @State private var hoveredID: String?
     @State private var focusRequest = 0
+    @State private var isComposing = false
+    @State private var editorFocused = false
+    @State private var searchField = SearchFieldReference()
+    /// Committed input revision. A first-consent request remembers the
+    /// revision, query and session it belongs to so editing, switching tab,
+    /// composing or an intervening submit invalidates the old callback.
+    @State private var inputRevision = 0
+    @State private var pendingConsent: PendingConsent?
     @State private var aiExpanded = false
     @State private var archiveOpen = false
     @State private var archiveQuery = ""
+    /// Where archive replay was entered from, so Back/Escape returns focus to
+    /// the archive filter or the originating search row.
+    @State private var archiveReplayOrigin: ArchiveReplayOrigin = .archiveBrowser
     @FocusState private var archiveFilterFocused: Bool
     @State private var pendingArchiveDeletion: AISearchArchiveEntry?
+    // Reading anchor + one-shot scroll correction for batch/summary insertion.
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var scrollTracker = ReaderSearchScrollTracker()
+    @State private var pendingAnchorSnapshot: ReaderSearchAnchorPolicy.Snapshot?
+    @State private var pendingAnchorRetries = 0
+    @State private var pendingSummaryReadyCheck = false
+    @State private var skipNextAnchorCapture = false
+    @State private var observedAnswerSignature = ""
+    @State private var summaryReadyOffered = false
+    @State private var lastAnnouncedFeedback = ""
     // The completed web answer, its query and its window belong to the
     // tab-scoped `QuickSearchModel`, so closing the rail (which destroys this
     // view) does not lose them. Only the in-flight task handle is view-local.
@@ -153,13 +194,118 @@ struct QuickSearchContent: View {
     @State private var workspaceTruncated = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.newsBarTheme) private var theme
 
     private var isRetro: Bool { theme == .retroEditorial }
+    private var increasedContrast: Bool { colorSchemeContrast == .increased }
+    private var isPlainSearchPage: Bool {
+        !QuickSearchRouting.usesLegacySurfaces
+            && selectedArchiveEntry == nil
+            && !archiveOpen
+            && !aiExpanded
+    }
+    private var privateReadingContext: Bool {
+        isPrivateContext || InterestController.shared.privateReading
+    }
+    private var networkOnline: Bool {
+        ReaderAutoSearchNetworkMonitor.shared.isOnline
+    }
 
     private static let primaryPreviewLimit = 5
 
+    /// Section-level changes fade once; rows never animate in a loop and no
+    /// layout animation runs while results are re-ranked, so the scroll
+    /// position stays put.
+    private var sectionMotion: Animation? {
+        reduceMotion ? nil : DashboardMotion.reveal
+    }
+
     var body: some View {
+        baseContent
+            .onChange(of: settings.aiSearchEnabled) { _, isEnabled in
+                if !isEnabled {
+                    let wasExpanded = aiExpanded
+                    aiExpanded = false
+                    if wasExpanded { requestFieldFocus() }
+                    if QuickSearchRouting.usesLegacySurfaces, surface == .ai {
+                        legacySelectSurface(.local)
+                    }
+                }
+            }
+            .onChange(of: autoSearch.revision) { _, _ in
+                pruneKeyboardSelection()
+            }
+            .onChange(of: autoSearch.summary) { _, summary in
+                // A retry may replace the answer; never leave a previous
+                // disclosure open over different quotes.
+                insightExpanded = false
+                if summary == nil { pendingSummaryReadyCheck = false }
+            }
+            .onChange(of: autoSearch.needsConsent) { _, needs in
+                // The session can withdraw the pending prompt when consent or
+                // the live environment changes; the stale callback must die.
+                if !needs { pendingConsent = nil }
+            }
+            .onChange(of: returnToSummaryRequest) { oldValue, newValue in
+                guard newValue != oldValue else { return }
+                returnToSummary()
+            }
+            .onChange(of: currentLayoutSignature) { _, _ in
+                handleLayoutChange()
+            }
+            .onChange(of: archiveRequest) { _, _ in
+                openArchive()
+            }
+            .onDisappear {
+                // Closing the rail stops an in-flight request so a hidden surface
+                // never spends a ticket, but the completed answer stays on the
+                // tab's model for the next open. The session owns authorization,
+                // privacy and network invalidation; the view only stops its own run
+                // and discards the retry snapshot/pending consent.
+                abandonPendingConsent()
+                preserveWebWorkAcrossClose()
+                pauseAutoSearch()
+                clearTransientSurfaceState()
+                onSummaryReadyChange(false)
+            }
+            .confirmationDialog(
+                L10n.string("reader.quickSearch.archive.deleteConfirmTitle", language: language),
+                isPresented: Binding(
+                    get: { pendingArchiveDeletion != nil },
+                    set: { presented in
+                        if !presented { pendingArchiveDeletion = nil }
+                    }
+                ),
+                presenting: pendingArchiveDeletion
+            ) { entry in
+                Button(
+                    L10n.string("reader.quickSearch.archive.delete", language: language),
+                    role: .destructive
+                ) {
+                    Task {
+                        await archiveController.remove(id: entry.id)
+                        if selectedArchiveEntry?.id == entry.id {
+                            selectedArchiveEntry = nil
+                        }
+                    }
+                    pendingArchiveDeletion = nil
+                }
+                Button(L10n.string("reader.quickSearch.archive.cancel", language: language), role: .cancel) {
+                    pendingArchiveDeletion = nil
+                }
+            } message: { entry in
+                Text(L10n.string(
+                    "reader.quickSearch.archive.deleteConfirmMessage",
+                    language: language,
+                    entry.query
+                ))
+            }
+    }
+
+    private var baseContent: some View {
         Group {
             if QuickSearchRouting.usesLegacySurfaces {
                 legacyBody
@@ -169,25 +315,59 @@ struct QuickSearchContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: fillsAvailableHeight ? .infinity : nil, alignment: .topLeading)
         .accessibilityElement(children: .contain)
-        .onAppear { activateIfNeeded() }
+        .onAppear {
+            if !QuickSearchRouting.usesLegacySurfaces {
+                autoSearch.revalidateEnvironment()
+            }
+            activateIfNeeded()
+            scrollTracker.displayedIDs = currentRows().visible.map(\.id)
+            observedAnswerSignature = currentAnswerSignature
+        }
+        .onChange(of: isPlainSearchPage, initial: true) { _, plain in
+            if !plain {
+                pendingConsent = nil
+                stopSummaryReadyAffordance()
+            }
+            onSearchPageChange(plain)
+        }
         .onChange(of: isActive) { _, active in
             if active {
-                activateIfNeeded()
+                reactivateSearchSurface()
             } else {
                 queryFocused = false
                 archiveFilterFocused = false
+                focusedRowID = nil
+                abandonPendingConsent()
                 pauseWebWork()
+                pauseAutoSearch()
+                clearTransientSurfaceState()
+                onSummaryReadyChange(false)
             }
         }
         .onChange(of: model.query) { _, newValue in
+            inputRevision &+= 1
+            pendingConsent = nil
+            pendingAnchorSnapshot = nil
+            stopSummaryReadyAffordance()
             model.workspaceResults = []
             model.workspaceSubjectTitles = [:]
             model.workspaceActiveResearchRuns = []
             workspaceMetadata = [:]
             workspacePartialResults = []
             workspaceTruncated = false
+            keyboardSelectionActive = false
+            showAllWeb = false
+            showAllPrimary = false
+            showPartial = false
+            showResearchDisclosure = false
+            insightExpanded = false
+            selectedID = nil
+            focusedRowID = nil
+            hoveredID = nil
+            skipNextAnchorCapture = true
             refreshLocalResults()
             handleQueryChange(newValue)
+            scrollToTop(animated: false)
         }
         .task(id: model.query) {
             await loadWorkspaceResults()
@@ -205,9 +385,7 @@ struct QuickSearchContent: View {
             refreshLocalResults()
         }
         .onChange(of: model.presentationRevision) { _, _ in
-            if let selectedID, !navigableIDs.contains(selectedID) {
-                self.selectedID = nil
-            }
+            pruneKeyboardSelection()
         }
         .onChange(of: researchReadingEnabled) { _, _ in
             refreshLocalResults()
@@ -220,54 +398,6 @@ struct QuickSearchContent: View {
             }
             if newSurface == .ai { aiModel.present() }
             queryFocused = newSurface != .ai
-        }
-        .onChange(of: settings.aiSearchEnabled) { _, isEnabled in
-            if !isEnabled {
-                let wasExpanded = aiExpanded
-                aiExpanded = false
-                if wasExpanded { requestFieldFocus() }
-                if QuickSearchRouting.usesLegacySurfaces, surface == .ai {
-                    legacySelectSurface(.local)
-                }
-            }
-        }
-        .onDisappear {
-            // Closing the rail stops an in-flight request so a hidden surface
-            // never spends a ticket, but the completed answer stays on the
-            // tab's model for the next open.
-            preserveWebWorkAcrossClose()
-        }
-        .confirmationDialog(
-            L10n.string("reader.quickSearch.archive.deleteConfirmTitle", language: language),
-            isPresented: Binding(
-                get: { pendingArchiveDeletion != nil },
-                set: { presented in
-                    if !presented { pendingArchiveDeletion = nil }
-                }
-            ),
-            presenting: pendingArchiveDeletion
-        ) { entry in
-            Button(
-                L10n.string("reader.quickSearch.archive.delete", language: language),
-                role: .destructive
-            ) {
-                Task {
-                    await archiveController.remove(id: entry.id)
-                    if selectedArchiveEntry?.id == entry.id {
-                        selectedArchiveEntry = nil
-                    }
-                }
-                pendingArchiveDeletion = nil
-            }
-            Button(L10n.string("reader.quickSearch.archive.cancel", language: language), role: .cancel) {
-                pendingArchiveDeletion = nil
-            }
-        } message: { entry in
-            Text(L10n.string(
-                "reader.quickSearch.archive.deleteConfirmMessage",
-                language: language,
-                entry.query
-            ))
         }
     }
 
@@ -290,138 +420,555 @@ struct QuickSearchContent: View {
     }
 
     private var unifiedSearch: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            searchBar
-            resultsHeader
-            resultsList
+        let rows = currentRows()
+        let input = feedbackInput(rows: rows)
+        let feedback = ReaderSearchFeedback.resolve(input)
+        return VStack(alignment: .leading, spacing: 0) {
+            searchBar(input: input)
+                .frame(height: ReaderSearchMetrics.searchFieldHeight)
+            resultsList(rows: rows, input: input, feedback: feedback)
+                .padding(.top, ReaderSearchMetrics.bottomInset)
+                .padding(.bottom, 10)
         }
         .frame(maxWidth: .infinity, maxHeight: fillsAvailableHeight ? .infinity : nil, alignment: .topLeading)
-        .background(webShortcutButton)
+        .background(webShortcutButton(input: input))
     }
 
-    private var searchBar: some View {
-        HStack(spacing: 6) {
+    private var isAutoBusy: Bool {
+        autoSearch.isRunning || autoSearch.isRetryingSummary
+    }
+
+    // MARK: - Search field and submit control
+
+    private var fieldShape: some InsettableShape {
+        EditorialSurfaceShape(
+            cornerRadius: ReaderSearchMetrics.searchFieldCornerRadius,
+            isRetro: isRetro
+        )
+    }
+
+    private var fieldFill: Color {
+        if isRetro { return RetroEditorialTokens.raisedPaper }
+        if increasedContrast || reduceTransparency {
+            return Color(nsColor: .controlBackgroundColor)
+        }
+        return Color(nsColor: .controlBackgroundColor)
+            .opacity(colorScheme == .dark ? 0.86 : 0.92)
+    }
+
+    private var fieldRestingBorder: Color {
+        if isRetro { return RetroEditorialTokens.rule.opacity(0.55) }
+        if increasedContrast { return Color(nsColor: .labelColor).opacity(0.55) }
+        return Color(nsColor: .separatorColor).opacity(0.62)
+    }
+
+    private var fieldFocusRing: Color {
+        if isRetro { return RetroEditorialTokens.brick }
+        if increasedContrast { return Color(nsColor: .labelColor) }
+        return Color(nsColor: .controlAccentColor)
+    }
+
+    private func searchBar(input: ReaderSearchFeedback.Input) -> some View {
+        let arrowEnabled = submitArrowEnabled(input: input)
+        return HStack(spacing: ReaderSearchMetrics.searchFieldControlGap) {
             QuickSearchInput(
                 text: $model.query,
-                placeholder: L10n.string("reader.quickSearch.placeholder", language: language),
+                placeholder: ReaderSearchFeedbackCopy.placeholder(language),
                 accessibilityLabel: L10n.string("reader.quickSearch.query", language: language),
                 help: L10n.string("reader.quickSearch.keyboardHint", language: language),
                 focusRequest: focusRequest,
-                isFocused: isActive && isResultsLayer,
-                onSubmit: activateSelected,
-                onWebSubmit: submitWebSearch,
+                isFocused: isActive && isPlainSearchPage,
+                onSubmit: handlePrimarySubmit,
+                onWebSubmit: handleExplicitSubmit,
                 onMoveSelection: moveSelection,
-                onEscape: handleEscape
+                onEscape: handleEscape,
+                onCompositionChange: { composing in
+                    if isComposing != composing { isComposing = composing }
+                },
+                onFocusChange: { focused in
+                    if editorFocused != focused { editorFocused = focused }
+                },
+                reference: searchField
             )
-            .frame(minWidth: 0, maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Button(action: submitWebSearch) {
-                if model.isSearching || model.webStartPending {
-                    ProgressView().controlSize(.mini).frame(width: 22, height: 22)
-                } else {
-                    HStack(spacing: 3) {
-                        Image(systemName: "globe")
-                        Text(webActionTitle)
-                            .font(.caption2.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .frame(minHeight: 24)
-                }
+            if settings.readerAutoSearchConsent != .off {
+                QuickSearchSubmitArrow(
+                    isBusy: isAutoBusy,
+                    isEnabled: arrowEnabled,
+                    language: language,
+                    helpText: submitArrowHelp(input: input),
+                    action: handleSubmitArrow
+                )
+                .frame(
+                    width: ReaderSearchMetrics.submitHitSize,
+                    height: ReaderSearchMetrics.submitHitSize
+                )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(model.isSearching || model.webStartPending || trimmedQuery.isEmpty)
-            .accessibilityLabel(webActionTitle)
-            .help(L10n.string("reader.quickSearch.webAction.help", language: language))
-
-            if settings.aiSearchEnabled {
-                Button(action: expandAI) {
-                    HStack(spacing: 2) {
-                        Image(systemName: "sparkles")
-                        Text("AI")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .frame(minWidth: 28, minHeight: 24)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel(L10n.string("reader.quickSearch.aiExpand", language: language))
-                .help(L10n.string("reader.quickSearch.aiExpand.help", language: language))
-            }
-
-            Menu {
-                Button(L10n.string("reader.quickSearch.openArchive", language: language)) {
-                    openArchive()
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .frame(width: 24, height: 24)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(width: 24)
-            .accessibilityLabel(L10n.string("reader.quickSearch.moreActions", language: language))
-            .help(L10n.string("reader.quickSearch.moreActions", language: language))
         }
+        .padding(.trailing, ReaderSearchMetrics.submitTrailingInset)
+        .frame(height: ReaderSearchMetrics.searchFieldHeight)
+        .background(fieldFill, in: fieldShape)
+        .overlay {
+            fieldShape
+                .strokeBorder(fieldRestingBorder, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            if editorFocused && isActive && isPlainSearchPage {
+                fieldShape
+                    .strokeBorder(fieldFocusRing, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: editorFocused)
+    }
+
+    private func submitArrowEnabled(input: ReaderSearchFeedback.Input) -> Bool {
+        if isComposing { return false }
+        if isAutoBusy { return true }
+        guard !trimmedQuery.isEmpty else { return false }
+        if input.restriction != nil { return false }
+        if settings.readerAutoSearchConsent == .off || settings.readerAutoSearchConsent == .localOnly {
+            return false
+        }
+        if autoSearch.isCurrentQuery(trimmedQuery) {
+            if autoSearch.phase == .localOnly {
+                switch autoSearch.localOnlyReason {
+                case .automaticBudgetUnavailable, .noProviders:
+                    return false
+                default:
+                    break
+                }
+            }
+            if autoSearch.notes.contains(.automaticBudgetUnavailable) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func submitArrowHelp(input: ReaderSearchFeedback.Input) -> String {
+        if isAutoBusy { return ReaderSearchFeedbackCopy.cancelTitle(language) }
+        return ReaderSearchFeedbackCopy.submitHelp(input: input, language: language)
+    }
+
+    /// One gesture for the single search path: run the same automatic session
+    /// as Return, or stop the run without discarding what has already arrived.
+    private func handleSubmitArrow() {
+        guard !searchField.hasMarkedText, !isComposing else { return }
+        if isAutoBusy {
+            stopSummaryReadyAffordance()
+            autoSearch.cancel(preserveResults: true)
+            requestFieldFocus()
+        } else {
+            submitAutoSearch()
+        }
+    }
+
+    private func toggleAutoSearch() {
+        handleSubmitArrow()
+    }
+
+    // MARK: - Single feedback slot
+
+    private func feedbackInput(rows: ReaderSearchRows) -> ReaderSearchFeedback.Input {
+        let trimmed = trimmedQuery
+        let isPrivate = privateReadingContext
+        let restriction = ReaderAutoSearchIntentDetector.liveRestriction(
+            query: trimmed,
+            isPrivate: isPrivate,
+            isOnline: networkOnline
+        )
+        let verified = autoSearch.verifiedPoints
+        let webVisible = autoSearch.showsResults(for: trimmed) && liveExternalDisplayAllowed
+        var input = ReaderSearchFeedback.Input()
+        input.isEmpty = trimmed.isEmpty
+        input.isComposing = isComposing
+        input.isCurrent = autoSearch.query.isEmpty || autoSearch.isCurrentQuery(trimmed)
+        input.isActive = isActive && isPlainSearchPage
+        if keyboardSelectionActive, let selectedID, rows.row(id: selectedID) != nil {
+            input.hasSelection = true
+        }
+        input.isQuestion = Self.looksLikeQuestion(trimmed)
+        input.consent = settings.readerAutoSearchConsent
+        input.restriction = restriction
+        input.needsConsent = autoSearch.needsConsent
+        input.canSummarize = ReaderAutoSearchRuntime.summaryBlock(for: settings) == nil
+        input.isPrivateContext = isPrivate
+        input.phase = autoSearch.phase
+        input.stage = autoSearch.stage
+        input.deliveryStage = autoSearch.deliveryStage
+        input.isRetrying = autoSearch.isRetryingSummary
+        input.hasAnswer = !verified.isEmpty
+        input.hasWebRows = webVisible && !autoSearch.candidates.isEmpty
+        input.hasResults = !(rows.primary.isEmpty && rows.research.isEmpty && rows.partial.isEmpty)
+        input.outcome = autoSearch.summaryOutcome
+        input.reason = autoSearch.reason
+        input.notes = autoSearch.notes
+        input.canRetry = autoSearch.canRetrySummary
+        input.localOnlyReason = autoSearch.localOnlyReason
+        input.failureCode = autoSearch.failure?.code
+        input.summaryIssue = mappedSummaryIssue
+        return input
+    }
+
+    /// Only fixed app-owned failure codes leave the session. Raw provider
+    /// messages, URLs and arbitrary error strings never reach the view.
+    private var mappedSummaryIssue: SummaryIssue? {
+        guard let failure = autoSearch.summaryFailure else { return nil }
+        switch failure.code {
+        case "no_key": return .missingCredential
+        case "no_model": return .missingModel
+        case "configuration_changed", "authorization_changed": return .identityChanged
+        case "quota": return .quota
+        case "dispatch_ceiling": return .dispatchLimit
+        case "http_401", "http_403": return .httpRejected
+        default: return nil
+        }
+    }
+
+    /// Whether the reader phrased this as a question or explicit request. The
+    /// intent's route cannot stand in for this: ordinary topics also take the
+    /// automatic path, but must not get a no-increment notice.
+    private static func looksLikeQuestion(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("?") || trimmed.contains("？") { return true }
+        let hasChineseQuestion = [
+            "为什么", "为何", "怎么", "如何", "哪些", "哪个", "什么",
+            "是否", "能否", "可否", "多少", "多久", "何时", "哪里", "哪儿",
+            "谁", "吗", "呢", "请问", "帮我", "请帮", "查一下", "告诉我",
+            "解释", "比较", "对比", "总结一下", "有没有", "是不是", "能不能",
+            "可不可以", "值得", "区别", "原因",
+        ].contains { trimmed.contains($0) }
+        if hasChineseQuestion { return true }
+        let lowered = trimmed.lowercased()
+        let pattern = #"(?:^|[^a-z])(?:why|how|what|when|where|which|who|whom|whose|is|are|was|were|do|does|did|can|could|should|would|will|has|have|explain|compare|summari[sz]e|tell me|find|look up|guide|steps)(?:[^a-z]|$)"#
+        return lowered.range(of: pattern, options: .regularExpression) != nil
     }
 
     @ViewBuilder
-    private var resultsHeader: some View {
-        if trimmedQuery.isEmpty {
-            Text(L10n.string("reader.quickSearch.localFirstHint", language: language))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if hasVisibleLocalMatches || hasActiveLocalFilter {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(countSummary)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    if model.hasPartialMatches {
-                        Text(L10n.string(
-                            "reader.quickSearch.partialCount",
-                            language: language,
-                            model.localCoverage.partialMatchCount
-                        ))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                    }
-
-                    if model.isLocalTruncated {
-                        Image(systemName: "info.circle")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .help(L10n.string("reader.quickSearch.truncated", language: language))
-                            .accessibilityLabel(L10n.string("reader.quickSearch.truncated", language: language))
-                    }
-
-                    Spacer(minLength: 0)
-                    filterMenu
-                }
-                if hasActiveLocalFilter {
-                    scopeSummary
-                }
+    private func feedbackSlot(
+        rows: ReaderSearchRows,
+        input: ReaderSearchFeedback.Input,
+        feedback: ReaderSearchFeedback
+    ) -> some View {
+        switch feedback {
+        case .none:
+            EmptyView()
+        case .hint:
+            feedbackStatusRow(
+                text: ReaderSearchFeedbackCopy.text(for: feedback, input: input, language: language),
+                showsRule: true
+            )
+        case .consent:
+            feedbackConsentRow()
+        case .progress(let progress):
+            if progress == .summary || progress == .supplement || progress == .verify {
+                insightCard(delivery: insightDelivery(for: feedback))
+            } else {
+                feedbackStatusRow(
+                    text: ReaderSearchFeedbackCopy.text(for: feedback, input: input, language: language),
+                    showsRule: true
+                )
             }
+        case .answer:
+            insightCard(delivery: .complete)
+        case .notice(let message, let action):
+            feedbackNoticeRow(message: message, action: action, input: input)
         }
     }
 
-    /// What is actually on screen, not the size of the model's arrays. With a
-    /// filter applied the total stays visible so the narrowing is honest.
-    private var countSummary: String {
-        let visible = model.localSnapshot.visibleCount
-        if hasActiveLocalFilter {
-            return L10n.string(
-                "reader.quickSearch.showingFiltered",
-                language: language,
-                visible,
-                model.localSnapshot.matchingCount
-            )
+    private func insightDelivery(for feedback: ReaderSearchFeedback) -> ReaderSearchInsightCard.Delivery {
+        if case .answer = feedback { return .complete }
+        if case .progress(let progress) = feedback,
+           progress == .summary || progress == .supplement || progress == .verify {
+            let verified = autoSearch.verifiedPoints
+            if !verified.isEmpty {
+                return .verifiedPrefix(verified)
+            }
+            if let stage = autoSearch.deliveryStage {
+                return .progress(stage)
+            }
+            return .progress(.generating)
         }
-        return L10n.string("reader.quickSearch.resultCount", language: language, visible)
+        return .complete
+    }
+
+    private func insightSources() -> [AISearchSource] {
+        if let summary = autoSearch.summary, !summary.sources.isEmpty {
+            return summary.sources
+        }
+        return autoSearch.summaryEvidence?.sources ?? []
+    }
+
+    private func insightCard(delivery: ReaderSearchInsightCard.Delivery) -> some View {
+        ReaderSearchInsightCard(
+            points: autoSearch.verifiedPoints,
+            sources: insightSources(),
+            language: language,
+            expanded: insightExpanded,
+            onToggleQuotes: {
+                guard case .complete = delivery else { return }
+                withAnimation(sectionMotion) {
+                    insightExpanded.toggle()
+                }
+            },
+            onOpenSource: onOpenSource,
+            returnToSummaryRequest: returnToSummaryRequest,
+            delivery: delivery
+        )
+        .transition(.opacity)
+        .animation(sectionMotion, value: insightExpanded)
+    }
+
+    private var feedbackMutedColor: Color {
+        if isRetro { return RetroEditorialTokens.fadedInk }
+        return Color(nsColor: .secondaryLabelColor)
+    }
+
+    private var feedbackRuleColor: Color {
+        if isRetro { return RetroEditorialTokens.rule.opacity(0.32) }
+        return Color(nsColor: .separatorColor).opacity(colorScheme == .dark ? 0.5 : 0.45)
+    }
+
+    private var feedbackAccentColor: Color {
+        if isRetro { return RetroEditorialTokens.brick }
+        return Color(nsColor: .controlAccentColor)
+    }
+
+    private func feedbackStatusRow(text: String, showsRule: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(text)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(feedbackMutedColor)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, minHeight: ReaderSearchMetrics.statusRowMinHeight, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            if showsRule {
+                Rectangle()
+                    .fill(feedbackRuleColor)
+                    .frame(height: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+
+    private func feedbackNoticeRow(
+        message: ReaderSearchFeedback.Message,
+        action: ReaderSearchFeedback.Action?,
+        input: ReaderSearchFeedback.Input
+    ) -> some View {
+        let text = ReaderSearchFeedbackCopy.text(for: message, language: language)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(text)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(feedbackMutedColor)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+            Spacer(minLength: 0)
+            if let action {
+                Button {
+                    handleFeedbackAction(action)
+                } label: {
+                    Text(ReaderSearchFeedbackCopy.actionTitle(for: action, language: language))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(feedbackAccentColor)
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(isComposing)
+                .accessibilityLabel(ReaderSearchFeedbackCopy.actionTitle(for: action, language: language))
+            }
+        }
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, minHeight: ReaderSearchMetrics.statusRowMinHeight, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(feedbackRuleColor)
+                .frame(height: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: action == nil ? .ignore : .contain)
+        .accessibilityLabel(text)
+    }
+
+    private func feedbackConsentRow() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ReaderSearchFeedbackCopy.consentTitle(language))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isRetro ? RetroEditorialTokens.ink : Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(ReaderSearchFeedbackCopy.consentBody(language))
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(feedbackMutedColor)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(ReaderSearchFeedbackCopy.consentLocalOnlyTitle(language)) {
+                    resolvePendingConsent(allowWeb: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+                .contentShape(Rectangle())
+                .disabled(isComposing || !isActive)
+                .accessibilityLabel(ReaderSearchFeedbackCopy.consentLocalOnlyTitle(language))
+
+                Button(ReaderSearchFeedbackCopy.consentAllowTitle(language)) {
+                    resolvePendingConsent(allowWeb: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+                .contentShape(Rectangle())
+                .disabled(isComposing || !isActive)
+                .accessibilityLabel(ReaderSearchFeedbackCopy.consentAllowTitle(language))
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(feedbackRuleColor)
+                .frame(height: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(ReaderSearchFeedbackCopy.consentTitle(language))
+    }
+
+    private func handleFeedbackAction(_ action: ReaderSearchFeedback.Action) {
+        switch action {
+        case .retrySummary:
+            retrySummaryFromUI()
+        case .searchAgain:
+            submitAutoSearch()
+        case .settings:
+            onConfigureAI()
+        }
+    }
+
+    private func retrySummaryFromUI() {
+        guard !searchField.hasMarkedText, !isComposing,
+              isActive, isPlainSearchPage,
+              !trimmedQuery.isEmpty,
+              autoSearch.isCurrentQuery(trimmedQuery),
+              autoSearch.phase == .completed,
+              autoSearch.canRetrySummary,
+              !autoSearch.isRunning,
+              !autoSearch.isRetryingSummary,
+              ReaderAutoSearchIntentDetector.liveRestriction(
+                query: trimmedQuery,
+                isPrivate: privateReadingContext,
+                isOnline: networkOnline
+              ) == nil
+        else {
+            requestFieldFocus()
+            return
+        }
+        insightExpanded = false
+        pendingSummaryReadyCheck = false
+        _ = autoSearch.retrySummary(
+            settings: settings,
+            isPrivate: privateReadingContext
+        )
+        requestFieldFocus()
+    }
+
+    private func resolvePendingConsent(allowWeb: Bool) {
+        guard !searchField.hasMarkedText, !isComposing,
+              isActive, isPlainSearchPage,
+              let pending = pendingConsent,
+              pending.inputRevision == inputRevision,
+              pending.query == trimmedQuery,
+              pending.queryIdentity == Self.queryIdentity(trimmedQuery),
+              autoSearch.isCurrentQuery(trimmedQuery),
+              autoSearch.needsConsent,
+              autoSearch.revision == pending.sessionRevision,
+              settings.readerAutoSearchConsent == .notAsked,
+              ReaderAutoSearchIntentDetector.liveRestriction(
+                query: trimmedQuery,
+                isPrivate: privateReadingContext,
+                isOnline: networkOnline
+              ) == nil
+        else {
+            requestFieldFocus()
+            return
+        }
+        // Consume before writing the preference: the callback can only act
+        // once even if a settings observation fires synchronously.
+        pendingConsent = nil
+        let query = trimmedQuery
+        if allowWeb {
+            settings.readerAutoSearchConsent = .granted
+            guard ReaderAutoSearchIntentDetector.liveRestriction(
+                query: query,
+                isPrivate: privateReadingContext,
+                isOnline: networkOnline
+            ) == nil,
+                  !isComposing,
+                  isActive,
+                  isPlainSearchPage,
+                  trimmedQuery == query
+            else {
+                requestFieldFocus()
+                return
+            }
+            insightExpanded = false
+            autoSearch.submit(
+                query: query,
+                settings: settings,
+                isPrivate: privateReadingContext,
+                localResults: autoSearchLocalResults()
+            )
+        } else {
+            settings.readerAutoSearchConsent = .localOnly
+            autoSearch.reset()
+        }
+        requestFieldFocus()
+    }
+
+    private func feedbackAnnouncement(
+        _ feedback: ReaderSearchFeedback,
+        input: ReaderSearchFeedback.Input
+    ) -> String {
+        switch feedback {
+        case .none:
+            return ""
+        case .answer:
+            return L10n.string("reader.quickSearch.auto.summary.title", language: language)
+        default:
+            return ReaderSearchFeedbackCopy.text(for: feedback, input: input, language: language)
+        }
+    }
+
+    private static func queryIdentity(_ value: String) -> String {
+        value
+            .folding(
+                options: [.widthInsensitive, .caseInsensitive, .diacriticInsensitive],
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    /// The rows on screen belong to the query in the field.
+    private var localResultsAreCurrent: Bool {
+        model.localSnapshotIsCurrent && !model.isLocalBuildPending
     }
 
     /// The active scope in words. A filled filter icon alone does not tell the
@@ -451,10 +998,6 @@ struct QuickSearchContent: View {
 
     private var scopeSummary: some View {
         HStack(spacing: 5) {
-            Image(systemName: "line.3.horizontal.decrease")
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
             Text(scopeSummaryText)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -462,13 +1005,12 @@ struct QuickSearchContent: View {
                 .truncationMode(.tail)
                 .help(scopeSummaryText)
                 .accessibilityLabel(
-                    L10n.string("reader.quickSearch.scope.title", language: language)
+                    L10n.string("reader.quickSearch.scope.local", language: language)
                         + ": " + scopeSummaryText
                 )
             Spacer(minLength: 0)
             Button {
                 resetFilters()
-                requestFieldFocus()
             } label: {
                 Text(L10n.string("reader.quickSearch.filter.reset", language: language))
                     .font(.caption2)
@@ -479,114 +1021,918 @@ struct QuickSearchContent: View {
         .padding(.leading, 2)
     }
 
-    private var resultsList: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if trimmedQuery.isEmpty {
-                        idleState
-                    } else {
-                        localSections
-                        webSection
-                        if showsNoResultsAtAll {
-                            unifiedEmptyState(
-                                title: L10n.string("reader.quickSearch.emptyTitle", language: language),
-                                message: hasActiveLocalFilter
-                                    ? L10n.string("reader.quickSearch.filter.empty", language: language)
-                                    : L10n.string("reader.quickSearch.emptyHint", language: language),
-                                systemImage: "doc.text.magnifyingglass"
-                            )
-                            if hasActiveLocalFilter {
-                                Button(L10n.string("reader.quickSearch.filter.reset", language: language)) {
-                                    resetFilters()
-                                }
-                                .buttonStyle(.borderless)
-                                .controlSize(.small)
-                                .frame(maxWidth: .infinity)
+    /// Filters stay reachable even when no primary local row survives them.
+    /// The row carries no empty-state copy of its own, so the single empty
+    /// message below remains the only one.
+    private var localFilterControls: some View {
+        HStack(spacing: 6) {
+            if hasActiveLocalFilter {
+                scopeSummary
+            } else {
+                Spacer(minLength: 0)
+            }
+            filterMenu
+        }
+        .padding(.top, 2)
+    }
+
+    private static let scrollSpace = "reader.search.scroll"
+
+    /// The view never renders external rows for a query that the live
+    /// restriction/consent state no longer permits. The session owns actual
+    /// invalidation and cancellation; this gate prevents a stale frame from
+    /// flashing old content before that update lands.
+    private var liveExternalDisplayAllowed: Bool {
+        guard settings.readerAutoSearchConsent == .granted else { return false }
+        return ReaderAutoSearchIntentDetector.liveRestriction(
+            query: trimmedQuery,
+            isPrivate: privateReadingContext,
+            isOnline: networkOnline
+        ) == nil
+    }
+
+    private func currentRows() -> ReaderSearchRows {
+        composedRows()
+    }
+
+    private func composedRows(
+        expanded: Bool? = nil,
+        researchOpen: Bool? = nil,
+        partialOpen: Bool? = nil
+    ) -> ReaderSearchRows {
+        let webCurrent = autoSearch.showsResults(for: trimmedQuery) && liveExternalDisplayAllowed
+        return ReaderSearchRows.compose(
+            local: model.localSnapshot,
+            localIsCurrent: localResultsAreCurrent,
+            web: autoSearch.candidates,
+            webIsCurrent: webCurrent,
+            expanded: expanded ?? showAllPrimary,
+            researchOpen: researchOpen ?? showsExpandedResearch,
+            partialOpen: partialOpen ?? showsExpandedPartials
+        )
+    }
+
+    private var currentAnswerSignature: String {
+        guard autoSearch.phase == .completed, !autoSearch.verifiedPoints.isEmpty else { return "" }
+        let points = autoSearch.verifiedPoints
+            .map { "\($0.id):\($0.text)" }
+            .joined(separator: ",")
+        let stamp = autoSearch.summary?.generatedAt.timeIntervalSince1970 ?? 0
+        return "\(stamp)|\(points)"
+    }
+
+    /// Layout identity that does not require composing the row list on every
+    /// body evaluation. It covers batch/summary insertions, expansion state
+    /// and feedback slot height so the reading anchor reacts exactly once per
+    /// actual layout change.
+    private var currentLayoutSignature: String {
+        let phase: String
+        switch autoSearch.phase {
+        case .idle: phase = "idle"
+        case .running: phase = "running"
+        case .completed: phase = "completed"
+        case .localOnly: phase = "localOnly"
+        case .cancelled: phase = "cancelled"
+        case .invalidated: phase = "invalidated"
+        case .failed: phase = "failed"
+        }
+        let delivery: String
+        if let stage = autoSearch.deliveryStage { delivery = String(describing: stage) } else { delivery = "-" }
+        let candidateIDs = autoSearch.candidates.map(\.id).joined(separator: ",")
+        let pointText = autoSearch.verifiedPoints.map { "\($0.id):\($0.text)" }.joined(separator: "§")
+        let notes = autoSearch.notes.map(\.rawValue).joined(separator: ",")
+        return [
+            String(model.presentationRevision),
+            String(autoSearch.revision),
+            isComposing ? "1" : "0",
+            isActive ? "1" : "0",
+            autoSearch.query,
+            trimmedQuery,
+            candidateIDs,
+            phase,
+            String(describing: autoSearch.stage),
+            delivery,
+            String(describing: autoSearch.summaryOutcome),
+            notes,
+            autoSearch.summary?.generatedAt.timeIntervalSince1970.description ?? "-",
+            pointText,
+            showAllPrimary ? "1" : "0",
+            showPartial ? "1" : "0",
+            showResearchDisclosure ? "1" : "0",
+            insightExpanded ? "1" : "0",
+            hasActiveLocalFilter ? "1" : "0",
+            autoSearch.isRetryingSummary ? "1" : "0",
+            autoSearch.needsConsent ? "1" : "0",
+            String(describing: settings.readerAutoSearchConsent),
+            String(describing: ReaderAutoSearchRuntime.summaryBlock(for: settings)),
+            String(describing: ReaderAutoSearchIntentDetector.liveRestriction(
+                query: trimmedQuery,
+                isPrivate: privateReadingContext,
+                isOnline: networkOnline
+            )),
+        ].joined(separator: "|")
+    }
+
+    private func resultsList(
+        rows: ReaderSearchRows,
+        input: ReaderSearchFeedback.Input,
+        feedback: ReaderSearchFeedback
+    ) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                feedbackSlot(rows: rows, input: input, feedback: feedback)
+
+                if !trimmedQuery.isEmpty {
+                    listHeader(rows: rows, input: input)
+                    if hasActiveLocalFilter {
+                        unifiedFilterScopeRow()
+                    }
+                }
+
+                if !trimmedQuery.isEmpty, !localResultsAreCurrent {
+                    localLoadingRow
+                }
+                if localResultsAreCurrent {
+                    let displayedPrimary = Array(rows.visible.prefix(rows.visiblePrimaryCount))
+                    ForEach(displayedPrimary) { row in
+                        projectedRow(row)
+                    }
+                    if rows.moreCount > 0 {
+                        showMoreButton(expanded: showAllPrimary, hiddenCount: rows.moreCount) {
+                            togglePrimaryExpansion()
+                        }
+                    }
+                    if !rows.research.isEmpty {
+                        projectedResearchHeader(rows: rows)
+                        if showsExpandedResearch {
+                            ForEach(rows.research) { row in
+                                projectedRow(row)
                             }
                         }
                     }
+                    if !rows.partial.isEmpty {
+                        projectedPartialHeader(rows: rows)
+                        if showsExpandedPartials {
+                            ForEach(rows.partial) { row in
+                                projectedRow(row)
+                            }
+                        }
+                    }
+                    if !researchReadingEnabled,
+                       model.workspaceResults.contains(where: \.isResearchMatch) {
+                        Label(
+                            L10n.string("reader.quickSearch.researchOff", language: language),
+                            systemImage: "eye.slash"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 2)
+                        .padding(.top, 4)
+                    }
+                    if model.isLocalTruncated {
+                        Text(L10n.string("reader.quickSearch.truncated", language: language))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 2)
+                            .padding(.top, 4)
+                    }
+                    if model.localCoverage.workspaceTruncated {
+                        Label(
+                            L10n.string("reader.quickSearch.workspaceTruncated", language: language),
+                            systemImage: "info.circle"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 2)
+                        .padding(.top, 4)
+                    }
                 }
-                .padding(.vertical, 2)
+
+                if shouldShowUnifiedEmptyState(rows: rows, feedback: feedback) {
+                    unifiedEmptyState(
+                        title: L10n.string("reader.quickSearch.emptyTitle", language: language),
+                        message: hasActiveLocalFilter
+                            ? L10n.string("reader.quickSearch.filter.empty", language: language)
+                            : L10n.string("reader.quickSearch.emptyHint", language: language),
+                        systemImage: "doc.text.magnifyingglass"
+                    )
+                }
             }
-            .frame(
-                maxWidth: .infinity,
-                minHeight: fillsAvailableHeight ? nil : 160,
-                maxHeight: fillsAvailableHeight ? .infinity : 470
+            .padding(.vertical, 2)
+            .scrollTargetLayout()
+        }
+        .coordinateSpace(name: Self.scrollSpace)
+        .scrollPosition($scrollPosition)
+        .onScrollGeometryChange(for: ReaderSearchScrollMetrics.self) { geometry in
+            let y = max(0, geometry.contentOffset.y)
+            let maxY = max(0, geometry.contentSize.height - geometry.containerSize.height)
+            return ReaderSearchScrollMetrics(y: y, maxY: maxY, viewportHeight: geometry.containerSize.height)
+        } action: { old, new in
+            scrollTracker.updateScroll(
+                y: new.y,
+                maxY: new.maxY,
+                viewportHeight: new.viewportHeight,
+                oldY: old.y,
+                hasPendingAnchor: pendingAnchorSnapshot != nil
             )
-            .onChange(of: selectedID) { _, newValue in
-                guard let newValue else { return }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) {
-                    proxy.scrollTo(newValue, anchor: .center)
+            if new.y <= ReaderSearchAnchorPolicy.topTolerance {
+                if summaryReadyOffered {
+                    summaryReadyOffered = false
+                    onSummaryReadyChange(false)
+                }
+            }
+        }
+        .onScrollPhaseChange { _, phase in
+            let active = phase == .tracking || phase == .interacting
+            scrollTracker.setDragging(active, hasPendingAnchor: pendingAnchorSnapshot != nil)
+        }
+        .mask { resultsFadeMask }
+        .frame(
+            maxWidth: .infinity,
+            minHeight: fillsAvailableHeight ? nil : 160,
+            maxHeight: fillsAvailableHeight ? .infinity : 470
+        )
+        .onChange(of: selectedID) { _, newValue in
+            guard keyboardSelectionActive, let newValue else { return }
+            let visible = scrollTracker.isRowVisible(newValue, viewportHeight: scrollTracker.viewportHeight)
+            guard ReaderSearchAnchorPolicy.shouldScrollSelectionIntoView(
+                keyboardInitiated: true,
+                isVisibleInViewport: visible
+            ) else { return }
+            let motion = reduceMotion ? nil : Animation.easeInOut(duration: 0.12)
+            withAnimation(motion) {
+                scrollPosition.scrollTo(id: newValue, anchor: .center)
+            }
+        }
+        .onChange(of: feedback) { old, new in
+            guard old != new else { return }
+            let text = feedbackAnnouncement(new, input: input)
+            guard !text.isEmpty, text != lastAnnouncedFeedback else { return }
+            lastAnnouncedFeedback = text
+            AccessibilityNotification.Announcement(text).post()
+        }
+        .onAppear {
+            if lastAnnouncedFeedback.isEmpty {
+                lastAnnouncedFeedback = feedbackAnnouncement(feedback, input: input)
+            }
+        }
+    }
+
+    private func shouldShowUnifiedEmptyState(
+        rows: ReaderSearchRows,
+        feedback: ReaderSearchFeedback
+    ) -> Bool {
+        guard case .none = feedback else { return false }
+        return !trimmedQuery.isEmpty
+            && localResultsAreCurrent
+            && rows.primary.isEmpty
+            && rows.research.isEmpty
+            && rows.partial.isEmpty
+            && !model.isSearching
+            && !model.webStartPending
+            && !autoSearch.isRunning
+            && !autoSearch.isRetryingSummary
+            && !model.localCoverage.workspaceTruncated
+    }
+
+    private func listHeader(rows: ReaderSearchRows, input: ReaderSearchFeedback.Input) -> some View {
+        let searchMode = input.consent == .granted
+            && input.restriction == nil
+            && autoSearch.showsResults(for: trimmedQuery)
+            && autoSearch.phase != .localOnly
+        let title: String
+        if searchMode {
+            title = L10n.string("reader.quickSearch.section.results", language: language)
+        } else {
+            title = L10n.string("reader.quickSearch.section.local", language: language)
+        }
+        return HStack(spacing: 8) {
+            Text(verbatim: "\(title) · \(rows.primary.count)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(feedbackMutedColor)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            filterMenu
+        }
+        .frame(minHeight: 32)
+    }
+
+    private func unifiedFilterScopeRow() -> some View {
+        let text = scopeSummaryText
+        return HStack(spacing: 8) {
+            Text(verbatim: text)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(feedbackMutedColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(text)
+                .accessibilityLabel(
+                    L10n.string("reader.quickSearch.scope.local", language: language) + ": " + text
+                )
+            Spacer(minLength: 0)
+            Button {
+                resetFilters()
+            } label: {
+                Text(L10n.string("reader.quickSearch.filter.reset", language: language))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(feedbackAccentColor)
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(L10n.string("reader.quickSearch.filter.reset", language: language))
+        }
+        .frame(minHeight: 28)
+    }
+
+    private func togglePrimaryExpansion() {
+        skipNextAnchorCapture = true
+        withAnimation(sectionMotion) {
+            showAllPrimary.toggle()
+        }
+    }
+
+    private func projectedResearchHeader(rows: ReaderSearchRows) -> some View {
+        let count = rows.research.count
+        return Button {
+            skipNextAnchorCapture = true
+            showResearchDisclosure.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: showsExpandedResearch ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .accessibilityHidden(true)
+                Text(verbatim: "\(L10n.string("reader.quickSearch.workspaceSection", language: language)) · \(count)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(feedbackMutedColor)
+                if researchActiveRunCount > 0 {
+                    HStack(spacing: 3) {
+                        ProgressView().controlSize(.mini)
+                        Text(L10n.string(
+                            "reader.quickSearch.research.live",
+                            language: language,
+                            researchActiveRunCount
+                        ))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(feedbackMutedColor)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 4)
+        .accessibilityLabel(projectedResearchAccessibilityLabel(count: count))
+        .accessibilityHint(L10n.string("reader.quickSearch.research.hint", language: language))
+    }
+
+    private func projectedResearchAccessibilityLabel(count: Int) -> String {
+        var label = "\(L10n.string("reader.quickSearch.workspaceSection", language: language)) \(count)"
+        if researchActiveRunCount > 0 {
+            label += ", " + L10n.string(
+                "reader.quickSearch.research.live",
+                language: language,
+                researchActiveRunCount
+            )
+        }
+        return label
+    }
+
+    private func projectedPartialHeader(rows: ReaderSearchRows) -> some View {
+        let count = rows.partial.count
+        if !hasAnyLocalPrimary {
+            return AnyView(sectionHeader(
+                L10n.string("reader.quickSearch.section.partial.title", language: language),
+                count: count
+            ))
+        }
+        return AnyView(
+            Button {
+                skipNextAnchorCapture = true
+                showPartial.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: showsExpandedPartials ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .accessibilityHidden(true)
+                    Text(L10n.string(
+                        "reader.quickSearch.section.partial",
+                        language: language,
+                        count
+                    ))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(feedbackMutedColor)
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+            .accessibilityLabel(L10n.string(
+                "reader.quickSearch.section.partial",
+                language: language,
+                count
+            ))
+            .accessibilityHint(L10n.string("reader.quickSearch.section.partial.hint", language: language))
+        )
+    }
+
+    private func activateRow(id: String) {
+        let rows = currentRows()
+        guard let row = rows.row(id: id) else {
+            pruneKeyboardSelection()
+            return
+        }
+        selectedID = id
+        keyboardSelectionActive = false
+        switch row.payload {
+        case .web(let candidate, _):
+            guard let destination = Self.allowedReaderURL(for: candidate.hit) else { return }
+            onOpenResult(destination)
+        case .local(let entry):
+            activate(entry.result, originRowID: id)
+        case .research(let workspace):
+            onOpenWorkspaceResult(workspace)
+        }
+    }
+
+    private func projectedRow(_ row: ReaderSearchRows.Row) -> some View {
+        Group {
+            switch row.payload {
+            case .web(let candidate, let local):
+                projectedWebRow(row: row, candidate: candidate, local: local)
+            case .local(let entry):
+                projectedLocalRow(row: row, entry: entry)
+            case .research(let workspace):
+                projectedResearchRow(row: row, workspace: workspace)
+            }
+        }
+        .id(row.id)
+        .onGeometryChange(for: ReaderSearchRowFrame.self) { proxy in
+            let frame = proxy.frame(in: .named("reader.search.scroll"))
+            return ReaderSearchRowFrame(minY: frame.minY, maxY: frame.maxY)
+        } action: { _, frame in
+            scrollTracker.updateFrame(id: row.id, minY: frame.minY, maxY: frame.maxY)
+        }
+    }
+
+    private func projectedLocalRow(row: ReaderSearchRows.Row, entry: QuickSearchRowEntry) -> some View {
+        let result = entry.result
+        let presentation = model.presentation(for: result)
+        let title = resultTitle(result)
+        let destination = Self.allowedReaderURL(for: result)
+        let isActionable = destination != nil || isReplayable(result) || workspaceResult(for: result) != nil
+        let bodySnippet: String? = presentation?.quality == .bodyPhrase
+            ? Self.cleanSnippet(presentation?.snippet, title: title)
+            : nil
+        let meta = projectedMeta(source: presentation?.sourceName ?? "", date: dateLabel(for: presentation))
+        let readState = presentation?.readState ?? .unknown
+        let label = projectedAccessibilityLabel(
+            title: title,
+            snippet: bodySnippet,
+            meta: meta,
+            readState: readState
+        )
+        return ZStack(alignment: .bottomTrailing) {
+            Button {
+                activateRow(id: row.id)
+            } label: {
+                projectedRowLabel(
+                    title: title,
+                    snippet: bodySnippet,
+                    meta: meta,
+                    isSelected: selectedID == row.id,
+                    isHovered: hoveredID == row.id,
+                    trailingInset: entry.duplicates.isEmpty ? 0 : 62
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!isActionable)
+            .focused($focusedRowID, equals: row.id)
+            .accessibilityLabel(label)
+            .accessibilityHint(isActionable ? "" : L10n.string("reader.quickSearch.unavailable", language: language))
+            .accessibilityAddTraits(selectedID == row.id ? .isSelected : [])
+            .contextMenu { rowContextMenu(entry, originRowID: row.id) }
+
+            if !entry.duplicates.isEmpty {
+                Menu {
+                    ForEach(entry.duplicates) { duplicate in
+                        Button(duplicateActionLabel(duplicate)) {
+                            selectedID = row.id
+                            keyboardSelectionActive = false
+                            activate(duplicate, originRowID: row.id)
+                        }
+                    }
+                } label: {
+                    Text(L10n.string(
+                        "reader.quickSearch.sameItem",
+                        language: language,
+                        entry.duplicates.count
+                    ))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(feedbackMutedColor)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: ReaderSearchMetrics.actionMinHitHeight)
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .padding(.trailing, 2)
+                .accessibilityLabel(L10n.string(
+                    "reader.quickSearch.sameItem.label",
+                    language: language,
+                    entry.duplicates.count + 1
+                ))
+            }
+        }
+        .onHover { hovering in updateHover(row.id, hovering: hovering) }
+    }
+
+    private func projectedWebRow(
+        row: ReaderSearchRows.Row,
+        candidate: QuickSearchWebCandidate,
+        local: QuickSearchRowEntry?
+    ) -> some View {
+        let hit = candidate.hit
+        let title = hit.title
+        let destination = Self.allowedReaderURL(for: hit)
+        let dateText = hit.publishedAt.map {
+            Self.dateLabel($0, kind: .published, language: language)
+        }
+        let meta = projectedMeta(source: hit.domain, date: dateText)
+        var readState: QuickSearchReadState = .unknown
+        if let local, let presentation = model.presentation(for: local.result) {
+            readState = presentation.readState
+        }
+        let label = projectedAccessibilityLabel(
+            title: title,
+            snippet: nil,
+            meta: meta,
+            readState: readState
+        )
+        return ZStack(alignment: .bottomTrailing) {
+            Button {
+                activateRow(id: row.id)
+            } label: {
+                projectedRowLabel(
+                    title: title,
+                    snippet: nil,
+                    meta: meta,
+                    isSelected: selectedID == row.id,
+                    isHovered: hoveredID == row.id,
+                    trailingInset: local == nil ? 0 : 62
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(destination == nil)
+            .focused($focusedRowID, equals: row.id)
+            .accessibilityLabel(label)
+            .accessibilityHint(destination == nil
+                ? L10n.string("reader.quickSearch.unavailable", language: language)
+                : "")
+            .accessibilityAddTraits(selectedID == row.id ? .isSelected : [])
+            .contextMenu {
+                if let local {
+                    localActionMenuContent(entry: local, originRowID: row.id)
+                }
+                if let url = destination {
+                    Button(L10n.string("reader.quickSearch.copyLink", language: language)) {
+                        copy(url.absoluteString)
+                    }
+                }
+            }
+
+            if let local {
+                Menu {
+                    localActionMenuContent(entry: local, originRowID: row.id)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(feedbackMutedColor)
+                        .frame(
+                            width: ReaderSearchMetrics.actionMinHitHeight,
+                            height: ReaderSearchMetrics.actionMinHitHeight
+                        )
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .padding(.trailing, 2)
+                .accessibilityLabel(L10n.string("reader.quickSearch.moreActions", language: language))
+            }
+        }
+        .onHover { hovering in updateHover(row.id, hovering: hovering) }
+    }
+
+    private func projectedResearchRow(
+        row: ReaderSearchRows.Row,
+        workspace: WorkspaceSearchResult
+    ) -> some View {
+        let title = projectedWorkspaceTitle(workspace)
+        let kind = resultSubtitle(.workspace(workspace))
+        let presentation = model.presentation(for: .workspace(workspace))
+        let source = presentation?.sourceName ?? kind
+        let meta = projectedMeta(source: source, date: dateLabel(for: presentation))
+        let snippetText = Self.cleanSnippet(presentation?.snippet, title: title)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let label = projectedAccessibilityLabel(
+            title: title,
+            snippet: nil,
+            meta: meta.isEmpty ? kind : "\(kind), \(meta)",
+            readState: .unknown
+        )
+        return Button {
+            activateRow(id: row.id)
+        } label: {
+            projectedRowLabel(
+                title: title,
+                snippet: nil,
+                meta: meta.isEmpty ? kind : meta,
+                isSelected: selectedID == row.id,
+                isHovered: hoveredID == row.id,
+                trailingInset: 0
+            )
+        }
+        .buttonStyle(.plain)
+        .focused($focusedRowID, equals: row.id)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selectedID == row.id ? .isSelected : [])
+        .contextMenu {
+            Button(L10n.string("reader.quickSearch.openWorkspace", language: language)) {
+                activateRow(id: row.id)
+            }
+        }
+        .onHover { hovering in updateHover(row.id, hovering: hovering) }
+        .help(snippetText ?? title)
+    }
+
+    private func projectedWorkspaceTitle(_ result: WorkspaceSearchResult) -> String {
+        switch result {
+        case let .subject(_, title, _, _): return title
+        case let .report(_, _, title, _, _): return title
+        case let .evidence(_, _, title, _, _): return title
+        case let .answer(_, query, _, _): return query
+        }
+    }
+
+    private func projectedMeta(source: String, date: String?) -> String {
+        var parts: [String] = []
+        if !source.isEmpty { parts.append(source) }
+        if let date, !date.isEmpty { parts.append(date) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func projectedAccessibilityLabel(
+        title: String,
+        snippet: String?,
+        meta: String,
+        readState: QuickSearchReadState
+    ) -> String {
+        var parts: [String] = [title]
+        if let snippet, !snippet.isEmpty { parts.append(snippet) }
+        if !meta.isEmpty { parts.append(meta) }
+        switch readState {
+        case .read: parts.append(L10n.string("reader.quickSearch.read", language: language))
+        case .unread: parts.append(L10n.string("reader.quickSearch.unread", language: language))
+        case .unknown: break
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func projectedRowLabel(
+        title: String,
+        snippet: String?,
+        meta: String,
+        isSelected: Bool,
+        isHovered: Bool,
+        trailingInset: CGFloat
+    ) -> some View {
+        let selectedFill: Color = isRetro
+            ? RetroEditorialTokens.brick.opacity(0.14)
+            : Color(nsColor: .controlAccentColor).opacity(0.12)
+        let hoverFill: Color = isRetro
+            ? RetroEditorialTokens.ink.opacity(0.05)
+            : Color(nsColor: .labelColor).opacity(0.05)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: title)
+                .font(.system(
+                    size: 13,
+                    weight: isSelected ? .semibold : .medium,
+                    design: isRetro ? .serif : .default
+                ))
+                .foregroundStyle(isRetro ? RetroEditorialTokens.ink : Color(nsColor: .labelColor))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if let snippet, !snippet.isEmpty {
+                Text(verbatim: snippet)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(feedbackMutedColor)
+                    .lineLimit(1)
+                    .multilineTextAlignment(.leading)
+            }
+            if !meta.isEmpty || trailingInset > 0 {
+                Text(verbatim: meta)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(feedbackMutedColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.trailing, trailingInset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .background(
+            isSelected ? selectedFill : (isHovered ? hoverFill : Color.clear),
+            in: EditorialSurfaceShape(cornerRadius: 8, isRetro: isRetro)
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(feedbackRuleColor.opacity(0.55))
+                .frame(height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .animation(reduceMotion ? nil : DashboardMotion.micro, value: isHovered)
+        .animation(reduceMotion ? nil : DashboardMotion.micro, value: isSelected)
+        .help(title)
+    }
+
+    @ViewBuilder
+    private func localActionMenuContent(entry: QuickSearchRowEntry, originRowID: String) -> some View {
+        Button(duplicateActionLabel(entry.result)) {
+            selectedID = originRowID
+            keyboardSelectionActive = false
+            activate(entry.result, originRowID: originRowID)
+        }
+        if !entry.duplicates.isEmpty {
+            Divider()
+            ForEach(entry.duplicates) { duplicate in
+                Button(duplicateActionLabel(duplicate)) {
+                    selectedID = originRowID
+                    keyboardSelectionActive = false
+                    activate(duplicate, originRowID: originRowID)
                 }
             }
         }
     }
 
+    private func updateHover(_ id: String, hovering: Bool) {
+        if hovering {
+            hoveredID = id
+        } else if hoveredID == id {
+            hoveredID = nil
+        }
+    }
+
+    /// A static top/bottom fade gives the single scroll area depth without a
+    /// material or a blur layer. Reduce Transparency keeps solid content.
     @ViewBuilder
-    private var localSections: some View {
-        if !mergedPrimaryRows.isEmpty {
-            sectionHeader(
-                L10n.string("reader.quickSearch.section.best", language: language),
-                count: mergedPrimaryRows.count
+    private var resultsFadeMask: some View {
+        if reduceTransparency {
+            Rectangle().fill(.black)
+        } else {
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [.clear, .black],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 7)
+                Rectangle().fill(.black)
+                LinearGradient(
+                    colors: [.black, .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 14)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var noResultsBlock: some View {
+        if showsNoResultsAtAll {
+            unifiedEmptyState(
+                title: L10n.string("reader.quickSearch.emptyTitle", language: language),
+                message: hasActiveLocalFilter
+                    ? L10n.string("reader.quickSearch.filter.empty", language: language)
+                    : L10n.string("reader.quickSearch.emptyHint", language: language),
+                systemImage: "doc.text.magnifyingglass"
             )
-            ForEach(displayedPrimaryRows) { entry in
-                localRow(entry)
+        }
+    }
+
+    @ViewBuilder
+    private func localSections() -> some View {
+        if !localResultsAreCurrent {
+            if !trimmedQuery.isEmpty {
+                localLoadingRow
             }
-            if mergedPrimaryRows.count > Self.primaryPreviewLimit {
-                showMoreButton(
-                    expanded: showAllPrimary,
-                    hiddenCount: mergedPrimaryRows.count - Self.primaryPreviewLimit
-                ) {
-                    showAllPrimary.toggle()
+        } else {
+            let primaryRows = mergedPrimaryRows
+            if !primaryRows.isEmpty {
+                sectionHeader(
+                    L10n.string("reader.quickSearch.section.local", language: language),
+                    count: primaryRows.count,
+                    showsFilter: true
+                )
+                if hasActiveLocalFilter {
+                    scopeSummary
                 }
-            }
-        }
-
-        if !researchPrimaryResults.isEmpty {
-            researchDisclosure
-        }
-
-        if !mergedPartialRows.isEmpty {
-            partialHeader
-            if showPartial || mergedPrimaryRows.isEmpty {
-                ForEach(mergedPartialRows) { entry in
+                ForEach(displayedPrimaryRows(primaryRows)) { entry in
                     localRow(entry)
                 }
+                if primaryRows.count > Self.primaryPreviewLimit {
+                    showMoreButton(
+                        expanded: showAllPrimary,
+                        hiddenCount: primaryRows.count - Self.primaryPreviewLimit
+                    ) {
+                        showAllPrimary.toggle()
+                    }
+                }
+            } else if hasActiveLocalFilter
+                        || !mergedPartialRows.isEmpty
+                        || !researchPrimaryResults.isEmpty {
+                // A filter can remove every primary row while partial or
+                // workspace rows remain. Keep the filter and its reset
+                // reachable instead of trapping the list in an empty scope.
+                localFilterControls
             }
-        }
 
-        if !researchReadingEnabled,
-           model.workspaceResults.contains(where: \.isResearchMatch) {
-            // The filter is silent otherwise: research rows simply vanish and
-            // the list looks complete. Say why they are missing.
-            Label(
-                L10n.string("reader.quickSearch.researchOff", language: language),
-                systemImage: "eye.slash"
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 2)
-        }
+            if !researchPrimaryResults.isEmpty {
+                researchDisclosure
+            }
 
-        if model.isLocalTruncated {
-            Text(L10n.string("reader.quickSearch.truncated", language: language))
+            if !mergedPartialRows.isEmpty {
+                partialHeader
+                if showPartial || !hasAnyLocalPrimary {
+                    ForEach(mergedPartialRows) { entry in
+                        localRow(entry)
+                    }
+                }
+            }
+
+            if !researchReadingEnabled,
+               model.workspaceResults.contains(where: \.isResearchMatch) {
+                // The filter is silent otherwise: research rows simply vanish
+                // and the list looks complete. Say why they are missing.
+                Label(
+                    L10n.string("reader.quickSearch.researchOff", language: language),
+                    systemImage: "eye.slash"
+                )
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 2)
-        }
+            }
 
-        if model.localCoverage.workspaceTruncated {
-            Label(
-                L10n.string("reader.quickSearch.workspaceTruncated", language: language),
-                systemImage: "info.circle"
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 2)
+            if model.isLocalTruncated {
+                Text(L10n.string("reader.quickSearch.truncated", language: language))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 2)
+            }
+
+            if model.localCoverage.workspaceTruncated {
+                Label(
+                    L10n.string("reader.quickSearch.workspaceTruncated", language: language),
+                    systemImage: "info.circle"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 2)
+            }
         }
+    }
+
+    /// Honest placeholder while an off-main local build for a new query is
+    /// running: never the previous query's rows, counts or keyboard order.
+    private var localLoadingRow: some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.mini)
+            Text(L10n.string("reader.quickSearch.localSearching", language: language))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .transition(.opacity)
     }
 
     @ViewBuilder
@@ -649,7 +1995,7 @@ struct QuickSearchContent: View {
     /// disclosure.
     private var showsExpandedResearch: Bool {
         showResearchDisclosure
-            || (mergedPrimaryRows.isEmpty && mergedPartialRows.isEmpty)
+            || (!hasAnyLocalPrimary && mergedPartialRows.isEmpty)
     }
 
     private var researchDisclosureAccessibilityLabel: String {
@@ -666,7 +2012,7 @@ struct QuickSearchContent: View {
 
     @ViewBuilder
     private var partialHeader: some View {
-        if mergedPrimaryRows.isEmpty {
+        if !hasAnyLocalPrimary {
             sectionHeader(
                 L10n.string("reader.quickSearch.section.partial.title", language: language),
                 count: mergedPartialRows.count
@@ -701,22 +2047,35 @@ struct QuickSearchContent: View {
     }
 
     private var showsExpandedPartials: Bool {
-        showPartial || mergedPrimaryRows.isEmpty
+        showPartial || !hasAnyLocalPrimary
     }
 
-    private func sectionHeader(_ title: String, count: Int) -> some View {
+    private func sectionHeader(
+        _ title: String,
+        count: Int,
+        showsFilter: Bool = false
+    ) -> some View {
         HStack(spacing: 5) {
-            Text("\(title) · \(count)")
-                .font(.system(size: 9, weight: .bold))
-                .tracking(0.4)
-                .foregroundStyle(.secondary)
-            Rectangle()
-                .fill(isRetro
-                      ? RetroEditorialTokens.rule.opacity(0.55)
-                      : Color(nsColor: .separatorColor).opacity(0.35))
-                .frame(height: 1)
+            Text(verbatim: "\(title) · \(count)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(feedbackMutedColor)
+            LinearGradient(
+                colors: [
+                    (isRetro ? RetroEditorialTokens.rule : Color(nsColor: .separatorColor))
+                        .opacity(0.45),
+                    (isRetro ? RetroEditorialTokens.rule : Color(nsColor: .separatorColor))
+                        .opacity(0.05),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 1)
+            if showsFilter {
+                filterMenu
+            }
         }
-        .padding(.top, 2)
+        .frame(minHeight: 28)
+        .padding(.top, 4)
         .accessibilityAddTraits(.isHeader)
     }
 
@@ -728,11 +2087,10 @@ struct QuickSearchContent: View {
                 Text(expanded
                      ? L10n.string("reader.quickSearch.showLess", language: language)
                      : L10n.string("reader.quickSearch.showMore", language: language, hiddenCount))
-                    .font(.caption2.weight(.medium))
+                    .font(.system(size: 12, weight: .medium))
             }
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .foregroundStyle(feedbackMutedColor)
+            .frame(maxWidth: .infinity, minHeight: ReaderSearchMetrics.actionMinHitHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -744,7 +2102,7 @@ struct QuickSearchContent: View {
     private var idleState: some View {
         unifiedEmptyState(
             title: L10n.string("reader.quickSearch.localPrompt", language: language),
-            message: L10n.string("reader.quickSearch.keyboardHint", language: language),
+            message: L10n.string("reader.quickSearch.idleHint", language: language),
             systemImage: "magnifyingglass"
         )
     }
@@ -783,17 +2141,24 @@ struct QuickSearchContent: View {
         model.localSnapshot.primaryRows
     }
 
+    /// True when the local snapshot has any primary row, including the one
+    /// pinned above the web section. Partial matches stay collapsed whenever a
+    /// primary result exists anywhere on screen.
+    private var hasAnyLocalPrimary: Bool {
+        !mergedPrimaryRows.isEmpty
+    }
+
     private var mergedPartialRows: [QuickSearchRowEntry] {
         model.localSnapshot.partialRows
     }
 
-    private var displayedPrimaryRows: [QuickSearchRowEntry] {
-        guard !showAllPrimary else { return mergedPrimaryRows }
-        return Array(mergedPrimaryRows.prefix(Self.primaryPreviewLimit))
+    private func displayedPrimaryRows(_ rows: [QuickSearchRowEntry]) -> [QuickSearchRowEntry] {
+        guard !showAllPrimary else { return rows }
+        return Array(rows.prefix(Self.primaryPreviewLimit))
     }
 
     private var hasVisibleLocalMatches: Bool {
-        model.localSnapshot.hasVisibleMatches
+        localResultsAreCurrent && model.localSnapshot.hasVisibleMatches
     }
 
     private var hasActiveLocalFilter: Bool {
@@ -817,9 +2182,14 @@ struct QuickSearchContent: View {
     }
 
     private var showsNoResultsAtAll: Bool {
-        !hasVisibleLocalMatches
+        localResultsAreCurrent
+            && !hasVisibleLocalMatches
             && !model.isSearching
             && !model.webStartPending
+            && !autoSearch.isRunning
+            && !autoSearch.isRetryingSummary
+            && !autoSearch.needsConsent
+            && !autoSearch.showsResults(for: trimmedQuery)
             && !model.hasWebOutcome(for: trimmedQuery)
             && !model.localCoverage.workspaceTruncated
     }
@@ -831,29 +2201,32 @@ struct QuickSearchContent: View {
         let isSelected = selectedID == rowID
         let destination = Self.allowedReaderURL(for: result)
         let isActionable = destination != nil || isReplayable(result) || workspaceResult(for: result) != nil
+        let title = resultTitle(result)
+        let cleanedSnippet = Self.cleanSnippet(presentation?.snippet, title: title)
 
         return ZStack(alignment: .bottomTrailing) {
             Button {
                 selectedID = rowID
+                keyboardSelectionActive = false
                 activate(result)
             } label: {
                 QuickSearchRowContent(
-                    icon: sourceIcon(presentation?.source),
-                    title: Self.highlighted(resultTitle(result), query: model.query),
-                    snippet: snippetText(presentation?.snippet),
+                    title: Self.highlighted(title, query: model.query),
+                    snippet: snippetText(cleanedSnippet),
                     source: presentation?.sourceName ?? "",
                     dateText: dateLabel(for: presentation),
-                    readState: presentation?.readState ?? .unknown,
-                    badges: rowBadges(for: presentation),
                     isSelected: isSelected,
                     isHovered: hoveredID == rowID,
-                    duplicateCount: entry.duplicates.count,
-                    language: language
+                    duplicateCount: entry.duplicates.count
                 )
             }
             .buttonStyle(.plain)
             .disabled(!isActionable)
-            .accessibilityLabel(accessibilityLabel(for: result, presentation: presentation))
+            .accessibilityLabel(accessibilityLabel(
+                for: result,
+                presentation: presentation,
+                snippet: cleanedSnippet
+            ))
             .accessibilityHint(isActionable ? "" : L10n.string("reader.quickSearch.unavailable", language: language))
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .contextMenu { rowContextMenu(entry) }
@@ -899,36 +2272,64 @@ struct QuickSearchContent: View {
         .id(rowID)
     }
 
-    private func rowBadges(for presentation: QuickSearchResultPresentation?) -> [QuickSearchBadge] {
-        guard let presentation else { return [] }
-        var badges: [QuickSearchBadge] = []
-        if presentation.quality == .titleExact {
-            badges.append(QuickSearchBadge(
-                text: L10n.string("reader.quickSearch.badge.titleExact", language: language),
-                tone: .accent
-            ))
-        } else if presentation.quality == .partial {
-            badges.append(QuickSearchBadge(
-                text: L10n.string("reader.quickSearch.badge.partial", language: language),
-                tone: .warning
-            ))
-        }
-        return badges
+    private func snippetText(_ cleaned: String?) -> Text? {
+        guard let cleaned else { return nil }
+        return Self.highlighted(cleaned, query: model.query)
     }
 
-    private func snippetText(_ snippet: String?) -> Text? {
-        guard let snippet, !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    /// Snippets arrive from search providers and page text, not from a
+    /// renderer. Strip the markup noise that would otherwise read as content
+    /// ("##", list bullets, HTML tags), drop fragments that only repeat the
+    /// title, and keep the sign of a leading negative number. Input work is
+    /// bounded; the row itself controls how many lines are shown.
+    static func cleanSnippet(_ raw: String?, title: String?) -> String? {
+        guard let raw else { return nil }
+        var text = String(raw.prefix(600))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(
+                of: "(?m)^\\s{0,3}#{1,6}(?:\\s+|$)",
+                with: "",
+                options: .regularExpression
+            )
+            .replacingOccurrences(
+                of: "(?m)^\\s*(?:[-*•>]\\s+)",
+                with: "",
+                options: .regularExpression
+            )
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 12 else { return nil }
+
+        guard let title else { return text }
+        let cleanTitle = String(title.prefix(600)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return text }
+        if QuickSearchText.normalized(text) == QuickSearchText.normalized(cleanTitle) {
             return nil
         }
-        return Self.highlighted(snippet, query: model.query)
+        if let range = text.range(
+            of: cleanTitle,
+            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+        ), range.lowerBound == text.startIndex {
+            let remainder = String(text[range.upperBound...])
+                .replacingOccurrences(
+                    of: #"^(?:[\s:：|·]|[-—–](?!\d))+"#,
+                    with: "",
+                    options: .regularExpression
+                )
+            guard remainder.count >= 12 else { return nil }
+            text = remainder
+        }
+        return text
     }
 
     private func accessibilityLabel(
         for result: QuickSearchResult,
-        presentation: QuickSearchResultPresentation?
+        presentation: QuickSearchResultPresentation?,
+        snippet: String?
     ) -> String {
         var parts = [resultTitle(result)]
-        if let snippet = presentation?.snippet, !snippet.isEmpty {
+        if let snippet {
             parts.append(snippet)
         }
         if let source = presentation?.sourceName, !source.isEmpty {
@@ -949,10 +2350,10 @@ struct QuickSearchContent: View {
     }
 
     @ViewBuilder
-    private func rowContextMenu(_ entry: QuickSearchRowEntry) -> some View {
+    private func rowContextMenu(_ entry: QuickSearchRowEntry, originRowID: String? = nil) -> some View {
         let result = entry.result
         Button(L10n.string("reader.quickSearch.open", language: language)) {
-            activate(result)
+            activate(result, originRowID: originRowID)
         }
         if let url = Self.allowedReaderURL(for: result) {
             Button(L10n.string("reader.quickSearch.copyLink", language: language)) {
@@ -968,7 +2369,7 @@ struct QuickSearchContent: View {
             Divider()
             ForEach(entry.duplicates) { duplicate in
                 Button(duplicateActionLabel(duplicate)) {
-                    activate(duplicate)
+                    activate(duplicate, originRowID: originRowID)
                 }
             }
         }
@@ -998,11 +2399,17 @@ struct QuickSearchContent: View {
         return nil
     }
 
-    private func activate(_ result: QuickSearchResult) {
+    private func activate(_ result: QuickSearchResult, originRowID: String? = nil) {
         switch result {
         case .archive(let entry):
-            archiveOpen = true
+            stopSummaryReadyAffordance()
+            pendingSummaryReadyCheck = false
+            archiveReplayOrigin = originRowID.map { ArchiveReplayOrigin.row($0) } ?? .archiveBrowser
+            archiveOpen = originRowID == nil
             selectedArchiveEntry = entry
+            selectedID = nil
+            keyboardSelectionActive = false
+            focusedRowID = nil
         case .workspace(let workspace):
             onOpenWorkspaceResult(workspace)
         case .news, .readerHistory:
@@ -1115,19 +2522,24 @@ struct QuickSearchContent: View {
             Image(systemName: hasActiveLocalFilter
                   ? "line.3.horizontal.decrease.circle.fill"
                   : "line.3.horizontal.decrease.circle")
-                .foregroundStyle(hasActiveLocalFilter ? Color.accentColor : Color.secondary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(hasActiveLocalFilter ? feedbackAccentColor : feedbackMutedColor)
+                .frame(
+                    width: ReaderSearchMetrics.actionMinHitHeight,
+                    height: ReaderSearchMetrics.actionMinHitHeight
+                )
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .accessibilityLabel(L10n.string("reader.quickSearch.filter.label", language: language))
-        .help(L10n.string("reader.quickSearch.filter.label", language: language))
+        .accessibilityLabel(L10n.string("reader.quickSearch.filter.localLabel", language: language))
+        .help(L10n.string("reader.quickSearch.filter.localLabel", language: language))
     }
 
     private func filterButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button {
             action()
-            requestFieldFocus()
         } label: {
             if active {
                 Label(title, systemImage: "checkmark")
@@ -1162,27 +2574,218 @@ struct QuickSearchContent: View {
         }
     }
 
-    private func sourceIcon(_ source: QuickSearchResultSource?) -> String {
-        switch source {
-        case .news: return "newspaper"
-        case .readerHistory: return "clock.arrow.circlepath"
-        case .archive: return "text.bubble"
-        case .workspace: return "flask"
-        case nil: return "doc.text"
-        }
-    }
-
     // MARK: - Web section
 
     @ViewBuilder
     private var webSection: some View {
-        if model.isSearching || model.webStartPending || model.hasWebOutcome(for: trimmedQuery) {
-            VStack(alignment: .leading, spacing: 6) {
-                webHeader
-                webBody
+        if QuickSearchRouting.usesLegacySurfaces {
+            if model.isSearching || model.webStartPending || model.hasWebOutcome(for: trimmedQuery) {
+                VStack(alignment: .leading, spacing: 6) {
+                    webHeader
+                    webBody
+                }
+                .padding(.top, 6)
             }
-            .padding(.top, 6)
+        } else if autoSearch.showsResults(for: trimmedQuery) {
+            autoWebSection
         }
+    }
+
+    // MARK: - Automatic web section
+
+    private var autoCandidates: [QuickSearchWebCandidate] {
+        guard autoSearch.showsResults(for: trimmedQuery) else { return [] }
+        return autoSearch.candidates
+    }
+
+    private var displayedAutoCandidates: [QuickSearchWebCandidate] {
+        guard !showAllWeb else { return autoCandidates }
+        return Array(autoCandidates.prefix(Self.primaryPreviewLimit))
+    }
+
+    private var autoWebSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            autoWebHeader
+            if autoSearch.isRunning, autoCandidates.isEmpty {
+                // The arrow already shows the run. A progress line appears only
+                // where it explains an otherwise empty section; it never pushes
+                // an already-visible first result down.
+                autoProgressRow
+            }
+            if autoCandidates.isEmpty {
+                if let emptyText = autoWebEmptyText {
+                    Text(emptyText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if autoWebCanRetry {
+                    Button(L10n.string("reader.quickSearch.auto.retry", language: language)) {
+                        submitAutoSearch()
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+            } else {
+                ForEach(displayedAutoCandidates) { candidate in
+                    webRow(candidate)
+                }
+                if autoCandidates.count > Self.primaryPreviewLimit {
+                    showMoreButton(
+                        expanded: showAllWeb,
+                        hiddenCount: autoCandidates.count - Self.primaryPreviewLimit
+                    ) {
+                        showAllWeb.toggle()
+                    }
+                }
+                if !autoSearch.failures.isEmpty || autoSearch.notes.contains(.partialResults) {
+                    Text(L10n.string("reader.quickSearch.auto.partial", language: language))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .help(autoSearch.failures.map(\.description).joined(separator: "\n"))
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .padding(.top, 6)
+        .transition(.opacity)
+    }
+
+    private var autoWebHeader: some View {
+        HStack(spacing: 5) {
+            Text(L10n.string("reader.quickSearch.webSection", language: language)
+                 + " · \(autoCandidates.count)")
+                .font(.system(size: 9, weight: .bold))
+                .tracking(0.3)
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            LinearGradient(
+                colors: [
+                    (isRetro ? RetroEditorialTokens.rule : Color(nsColor: .separatorColor))
+                        .opacity(0.35),
+                    .clear,
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 1)
+            if let recency = autoSearch.intent?.recency {
+                Text(Self.recencyWindowLabel(recency, language: language))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .accessibilityLabel(L10n.string(
+                        "reader.quickSearch.webWindow",
+                        language: language
+                    ) + ": " + Self.recencyWindowLabel(recency, language: language))
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private var autoProgressRow: some View {
+        HStack(spacing: 7) {
+            ProgressView().controlSize(.mini)
+            Text(autoProgressText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var autoProgressText: String {
+        if autoSearch.readingProgress != nil {
+            // The reading status is intentionally count-free: dispatched is
+            // starts, not completed pages, and the shared copy has no
+            // specifiers. Keep the call shape aligned with that copy.
+            return L10n.string("reader.quickSearch.auto.reading", language: language)
+        }
+        if !autoSearch.pages.isEmpty, autoSearch.summaryPossible {
+            return L10n.string("reader.quickSearch.auto.summarizing", language: language)
+        }
+        return L10n.string("reader.quickSearch.auto.searching", language: language)
+    }
+
+    /// Distinguishes the four honest outcomes: nothing found, provider
+    /// unavailable, permission stopped before dispatch, and no readable page.
+    private var autoWebEmptyText: String? {
+        guard !autoSearch.isRunning else { return nil }
+        switch autoSearch.phase {
+        case .localOnly:
+            guard autoSearch.requestedExternal else { return nil }
+            return autoLocalOnlyText(autoSearch.localOnlyReason)
+        case .invalidated:
+            return L10n.string("reader.quickSearch.auto.invalidated", language: language)
+        case .failed:
+            return autoSearch.failure?.message(language)
+                ?? L10n.string("reader.quickSearch.auto.unavailable", language: language)
+        case .completed:
+            if autoSearch.notes.contains(.searchUnavailable) {
+                return L10n.string("reader.quickSearch.auto.unavailable", language: language)
+            }
+            if autoSearch.notes.contains(.automaticBudgetUnavailable) {
+                return L10n.string("reader.quickSearch.webBudget", language: language)
+            }
+            if autoSearch.notes.contains(.deadlineReached) {
+                return L10n.string("reader.quickSearch.auto.deadline", language: language)
+            }
+            return L10n.string("reader.quickSearch.auto.empty", language: language)
+        case .cancelled:
+            return L10n.string("reader.quickSearch.webCancelled", language: language)
+        case .idle, .running:
+            return nil
+        }
+    }
+
+    private var autoWebCanRetry: Bool {
+        guard !autoSearch.isRunning, autoSearch.requestedExternal else { return false }
+        guard autoCandidates.isEmpty else { return false }
+        switch autoSearch.phase {
+        case .failed:
+            return true
+        case .completed:
+            return true
+        case .localOnly:
+            switch autoSearch.localOnlyReason {
+            case .offline, .notAuthorized, .automaticBudgetUnavailable, .noProviders:
+                return true
+            case .obviouslyLocal, .privateContent, .emptyQuery, nil:
+                return false
+            }
+        case .idle, .running, .cancelled, .invalidated:
+            return false
+        }
+    }
+
+    private func autoLocalOnlyText(_ reason: ReaderAutoSearchLocalOnlyReason?) -> String {
+        switch reason {
+        case .privateContent:
+            return L10n.string("reader.quickSearch.auto.private", language: language)
+        case .offline:
+            return L10n.string("reader.quickSearch.auto.offline", language: language)
+        case .notAuthorized:
+            return L10n.string("reader.quickSearch.auto.notAuthorized", language: language)
+        case .automaticBudgetUnavailable:
+            return L10n.string("reader.quickSearch.webBudget", language: language)
+        case .noProviders:
+            return L10n.string("reader.quickSearch.auto.noProviders", language: language)
+        case .emptyQuery:
+            return L10n.string("reader.quickSearch.auto.empty", language: language)
+        case .obviouslyLocal, nil:
+            return L10n.string("reader.quickSearch.auto.localIntent", language: language)
+        }
+    }
+
+    /// One-line acknowledgement after the reader explicitly keeps the side
+    /// window local. It disappears as soon as the query changes.
+    private var autoLocalOnlyKeptVisible: Bool {
+        !trimmedQuery.isEmpty
+            && settings.readerAutoSearchConsent == .localOnly
+            && autoSearch.phase == .invalidated
+            && !autoSearch.requestedExternal
     }
 
     private var webHeader: some View {
@@ -1410,54 +3013,29 @@ struct QuickSearchContent: View {
         let rowID = Self.webRowID(candidate)
         let destination = Self.allowedReaderURL(for: hit)
         let isSelected = selectedID == rowID
-        var badges: [QuickSearchBadge] = []
-        if candidate.duplicateOf != nil {
-            badges.append(QuickSearchBadge(
-                text: L10n.string("reader.quickSearch.web.duplicate", language: language),
-                tone: .secondary
-            ))
-        } else if candidate.isExternalNew {
-            badges.append(QuickSearchBadge(
-                text: L10n.string("reader.quickSearch.web.new", language: language),
-                tone: .accent
-            ))
-        } else {
-            badges.append(QuickSearchBadge(
-                text: L10n.string("reader.quickSearch.web.existing", language: language),
-                tone: .secondary
-            ))
-        }
-        if !candidate.isOnTopic {
-            badges.append(QuickSearchBadge(
-                text: L10n.string("reader.quickSearch.web.weak", language: language),
-                tone: .warning
-            ))
-        }
+        let cleanedSnippet = Self.cleanSnippet(hit.snippet, title: hit.title)
 
         return Button {
             selectedID = rowID
+            keyboardSelectionActive = false
             guard let destination else { return }
             onOpenResult(destination)
         } label: {
             QuickSearchRowContent(
-                icon: "globe",
                 title: Self.highlighted(hit.title, query: model.query),
-                snippet: hit.snippet.isEmpty ? nil : Self.highlighted(hit.snippet, query: model.query),
+                snippet: snippetText(cleanedSnippet),
                 source: hit.domain,
                 dateText: hit.publishedAt.map {
                     Self.dateLabel($0, kind: .published, language: language)
                 },
-                readState: .unknown,
-                badges: badges,
                 isSelected: isSelected,
                 isHovered: hoveredID == rowID,
-                duplicateCount: 0,
-                language: language
+                duplicateCount: 0
             )
         }
         .buttonStyle(.plain)
         .disabled(destination == nil)
-        .accessibilityLabel([hit.title, hit.snippet, hit.domain]
+        .accessibilityLabel([hit.title, cleanedSnippet ?? "", hit.domain]
             .filter { !$0.isEmpty }
             .joined(separator: ", "))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1608,6 +3186,8 @@ struct QuickSearchContent: View {
 
     private func expandAI() {
         guard settings.aiSearchEnabled else { return }
+        abandonPendingConsent()
+        stopSummaryReadyAffordance()
         if aiModel.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let current = trimmedQuery
             if !current.isEmpty { aiModel.question = current }
@@ -1658,7 +3238,11 @@ struct QuickSearchContent: View {
                 entries: archiveController.entries,
                 query: archiveQuery,
                 language: language,
-                onSelect: { selectedArchiveEntry = $0 },
+                onSelect: { entry in
+                    archiveReplayOrigin = .archiveBrowser
+                    selectedArchiveEntry = entry
+                    onSummaryReadyChange(false)
+                },
                 onCopy: { copy(AISearchArchiveView.restoredAnswer(for: $0).plainText(language)) },
                 onOpenSource: openArchivedSource,
                 onRemove: { pendingArchiveDeletion = $0 },
@@ -1669,25 +3253,63 @@ struct QuickSearchContent: View {
     }
 
     private func openArchive() {
+        abandonPendingConsent()
+        stopSummaryReadyAffordance()
+        pendingSummaryReadyCheck = false
         aiExpanded = false
         archiveOpen = true
         archiveQuery = ""
+        archiveReplayOrigin = .archiveBrowser
+        selectedArchiveEntry = nil
         selectedID = nil
+        keyboardSelectionActive = false
+        focusedRowID = nil
         DispatchQueue.main.async { archiveFilterFocused = true }
     }
 
     private func closeArchive() {
         archiveOpen = false
         selectedArchiveEntry = nil
+        archiveReplayOrigin = .archiveBrowser
         archiveFilterFocused = false
+        selectedID = nil
+        focusedRowID = nil
         requestFieldFocus()
+    }
+
+    private func exitArchiveReplay() {
+        guard selectedArchiveEntry != nil else { return }
+        let origin = archiveReplayOrigin
+        selectedArchiveEntry = nil
+        stopSummaryReadyAffordance()
+        switch origin {
+        case .archiveBrowser:
+            if !QuickSearchRouting.usesLegacySurfaces {
+                archiveOpen = true
+            }
+            DispatchQueue.main.async { archiveFilterFocused = true }
+        case .row(let rowID):
+            archiveOpen = false
+            archiveReplayOrigin = .archiveBrowser
+            archiveFilterFocused = false
+            let rows = currentRows()
+            if rows.row(id: rowID) != nil {
+                selectedID = rowID
+                keyboardSelectionActive = false
+                DispatchQueue.main.async { focusedRowID = rowID }
+            } else {
+                selectedID = nil
+                focusedRowID = nil
+                requestFieldFocus()
+            }
+        }
     }
 
     private func archiveReplay(_ entry: AISearchArchiveEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button {
-                    selectedArchiveEntry = nil
+                    exitArchiveReplay()
                 } label: {
                     Label(
                         L10n.string("reader.quickSearch.archive.back", language: language),
@@ -1740,56 +3362,115 @@ struct QuickSearchContent: View {
         selectedArchiveEntry == nil && !archiveOpen && !aiExpanded
     }
 
+    /// Legacy surfaces keep their historical keyboard order. The unified path
+    /// consumes the exact same projection as the visible rows.
     private var navigableIDs: [String] {
-        var ids = model.localSnapshot.navigableIDs
-        ids.append(contentsOf: newWebCandidates.map(Self.webRowID))
-        ids.append(contentsOf: relatedWebCandidates.map(Self.webRowID))
-        return ids
+        if !QuickSearchRouting.usesLegacySurfaces {
+            return currentRows().navigableIDs
+        }
+        let localIDs = localResultsAreCurrent ? model.localSnapshot.navigableIDs : []
+        return localIDs
+            + newWebCandidates.map(Self.webRowID)
+            + relatedWebCandidates.map(Self.webRowID)
     }
 
     private func moveSelection(_ delta: Int) {
-        let ids = navigableIDs
-        guard !ids.isEmpty else { return }
-        let nextIndex: Int
-        if let selectedID, let current = ids.firstIndex(of: selectedID) {
-            nextIndex = min(max(current + delta, 0), ids.count - 1)
-        } else {
-            nextIndex = delta > 0 ? 0 : ids.count - 1
+        if QuickSearchRouting.usesLegacySurfaces {
+            let ids = navigableIDs
+            guard !ids.isEmpty else { return }
+            let nextIndex: Int
+            if let selectedID, let current = ids.firstIndex(of: selectedID) {
+                nextIndex = min(max(current + delta, 0), ids.count - 1)
+            } else {
+                nextIndex = delta > 0 ? 0 : ids.count - 1
+            }
+            selectedID = ids[nextIndex]
+            keyboardSelectionActive = true
+            return
         }
-        selectedID = ids[nextIndex]
-        ensureSelectionExpanded(ids[nextIndex])
+        guard !searchField.hasMarkedText, !isComposing, isPlainSearchPage else { return }
+        var rows = currentRows()
+        let from = keyboardSelectionActive ? selectedID : nil
+        if keyboardSelectionActive,
+           rows.shouldExpandPrimaryForMove(from: from, delta: delta),
+           !showAllPrimary {
+            skipNextAnchorCapture = true
+            pendingAnchorSnapshot = nil
+            showAllPrimary = true
+            rows = currentRows()
+        }
+        guard let target = rows.selectionTarget(from: from, delta: delta) else { return }
+        if rows.requiresPrimaryExpansion(toKeep: [target], expanded: showAllPrimary) {
+            skipNextAnchorCapture = true
+            pendingAnchorSnapshot = nil
+            showAllPrimary = true
+        }
+        selectedID = target
+        keyboardSelectionActive = true
+        hoveredID = nil
     }
 
-    private func ensureSelectionExpanded(_ id: String) {
-        if mergedPrimaryRows.contains(where: { $0.id == id }) {
-            let index = mergedPrimaryRows.firstIndex { $0.id == id } ?? 0
-            if index >= Self.primaryPreviewLimit { showAllPrimary = true }
-        } else if mergedPartialRows.contains(where: { $0.id == id }) {
-            if mergedPrimaryRows.isEmpty == false { showPartial = true }
+    /// Plain Return with no ↑/↓ selection submits; only an explicit keyboard
+    /// selection opens a row. ⌘↩ always submits.
+    private func handlePrimarySubmit() {
+        if QuickSearchRouting.usesLegacySurfaces {
+            activateSelected()
+            return
         }
+        guard !searchField.hasMarkedText, !isComposing else { return }
+        if keyboardSelectionActive {
+            guard let selectedID else { return }
+            let rows = currentRows()
+            guard rows.row(id: selectedID) != nil else {
+                // The selected row disappeared between the key and this
+                // callback: disarm and do not open a neighbor or dispatch.
+                pruneKeyboardSelection()
+                return
+            }
+            activateSelected()
+        } else {
+            submitAutoSearch()
+        }
+    }
+
+    private func handleExplicitSubmit() {
+        guard !searchField.hasMarkedText, !isComposing else { return }
+        submitAutoSearch()
     }
 
     private func activateSelected() {
-        guard let selectedID else {
-            // Return with nothing selected arms the first visible row instead
-            // of opening a result the filters may have hidden.
-            moveSelection(1)
+        if QuickSearchRouting.usesLegacySurfaces {
+            guard let selectedID else {
+                moveSelection(1)
+                return
+            }
+            guard navigableIDs.contains(selectedID) else { return }
+            if let result = (model.localResults + model.localPartialResults).first(where: { $0.id == selectedID }) {
+                activate(result)
+                return
+            }
+            let candidates = QuickSearchRouting.usesLegacySurfaces
+                ? currentWebCandidates
+                : autoCandidates
+            if let candidate = candidates.first(where: { Self.webRowID($0) == selectedID }),
+               let url = Self.allowedReaderURL(for: candidate.hit) {
+                onOpenResult(url)
+            }
             return
         }
-        guard navigableIDs.contains(selectedID) else { return }
-        if let result = (model.localResults + model.localPartialResults).first(where: { $0.id == selectedID }) {
-            activate(result)
+        guard let selectedID else { return }
+        let rows = currentRows()
+        guard let row = rows.row(id: selectedID) else {
+            pruneKeyboardSelection()
             return
         }
-        if let candidate = currentWebCandidates.first(where: { Self.webRowID($0) == selectedID }),
-           let url = Self.allowedReaderURL(for: candidate.hit) {
-            onOpenResult(url)
-        }
+        activateRow(id: row.id)
     }
 
     private func handleEscape() {
+        guard !searchField.hasMarkedText, !isComposing else { return }
         if selectedArchiveEntry != nil {
-            selectedArchiveEntry = nil
+            exitArchiveReplay()
             return
         }
         if archiveOpen {
@@ -1800,16 +3481,46 @@ struct QuickSearchContent: View {
             collapseAI()
             return
         }
-        if selectedID != nil {
+        if insightExpanded {
+            insightExpanded = false
+            return
+        }
+        if pendingConsent != nil || autoSearch.needsConsent {
+            abandonPendingConsent()
+            requestFieldFocus()
+            return
+        }
+        if selectedID != nil || keyboardSelectionActive {
             selectedID = nil
+            keyboardSelectionActive = false
+            focusedRowID = nil
+            requestFieldFocus()
+            return
+        }
+        if isAutoBusy {
+            stopSummaryReadyAffordance()
+            autoSearch.cancel(preserveResults: true)
+            requestFieldFocus()
+            return
+        }
+        if hasActiveLocalFilter {
+            resetFilters()
             return
         }
         if !trimmedQuery.isEmpty {
+            stopSummaryReadyAffordance()
+            pendingSummaryReadyCheck = false
+            pendingAnchorSnapshot = nil
             cancelWebWork(clearCompleted: true)
+            autoSearch.reset()
             model.query = ""
             showAllPrimary = false
             showPartial = false
             showResearchDisclosure = false
+            insightExpanded = false
+            selectedID = nil
+            keyboardSelectionActive = false
+            focusedRowID = nil
             model.resetFilters()
             return
         }
@@ -1818,6 +3529,11 @@ struct QuickSearchContent: View {
 
     private func handleQueryChange(_ newValue: String) {
         let normalized = QuickSearchText.normalized(newValue)
+        if !autoSearch.isCurrentQuery(newValue) || autoSearch.needsConsent {
+            // A different text invalidates the whole automatic answer; the
+            // local rows are rebuilt separately and stay instant.
+            autoSearch.reset()
+        }
         if let activeQuery = model.webActiveQuery,
            QuickSearchText.normalized(activeQuery) != normalized {
             // Stop the request that belongs to the old text; it must not land
@@ -1838,9 +3554,7 @@ struct QuickSearchContent: View {
         }
         showAllPrimary = false
         showPartial = false
-        if let selectedID, !navigableIDs.contains(selectedID) {
-            self.selectedID = nil
-        }
+        showResearchDisclosure = false
     }
 
     private func requestFieldFocus() {
@@ -1860,15 +3574,257 @@ struct QuickSearchContent: View {
 
     /// ⌘↩ stays available even when focus has moved to a result or filter
     /// control. The search field handles the same chord natively; the sequence
-    /// guard in `submitWebSearch` makes a double delivery harmless.
-    private var webShortcutButton: some View {
-        Button("") { submitWebSearch() }
+    /// guard in `submitAutoSearch` makes a double delivery harmless.
+    private func webShortcutButton(input: ReaderSearchFeedback.Input) -> some View {
+        let enabled: Bool
+        if QuickSearchRouting.usesLegacySurfaces {
+            enabled = isActive
+                && !isComposing
+                && !trimmedQuery.isEmpty
+                && !model.isSearching
+                && !model.webStartPending
+        } else {
+            enabled = isActive
+                && isPlainSearchPage
+                && !isComposing
+                && !trimmedQuery.isEmpty
+                && settings.readerAutoSearchConsent != .off
+                && settings.readerAutoSearchConsent != .localOnly
+                && input.restriction == nil
+                && !isAutoBusy
+        }
+        return Button("") { handleExplicitSubmit() }
             .keyboardShortcut(.return, modifiers: .command)
             .buttonStyle(.plain)
             .frame(width: 0, height: 0)
             .opacity(0)
             .accessibilityHidden(true)
-            .disabled(!isActive || model.isSearching || model.webStartPending || trimmedQuery.isEmpty)
+            .disabled(!enabled)
+    }
+
+    // MARK: - Scroll anchor and transient summary return
+
+    private func scrollToTop(animated: Bool) {
+        pendingAnchorSnapshot = nil
+        if animated && !reduceMotion {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                scrollPosition.scrollTo(y: 0)
+            }
+        } else {
+            scrollPosition.scrollTo(y: 0)
+        }
+    }
+
+    private func stopSummaryReadyAffordance() {
+        pendingSummaryReadyCheck = false
+        guard summaryReadyOffered else { return }
+        summaryReadyOffered = false
+        onSummaryReadyChange(false)
+    }
+
+    private func returnToSummary() {
+        guard !trimmedQuery.isEmpty,
+              autoSearch.phase == .completed,
+              !autoSearch.verifiedPoints.isEmpty
+        else {
+            stopSummaryReadyAffordance()
+            return
+        }
+        stopSummaryReadyAffordance()
+        pendingAnchorSnapshot = nil
+        if reduceMotion {
+            scrollPosition.scrollTo(y: 0)
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                scrollPosition.scrollTo(y: 0)
+            }
+        }
+        scrollTracker.currentY = 0
+    }
+
+    private func handleLayoutChange() {
+        if QuickSearchRouting.usesLegacySurfaces {
+            pruneKeyboardSelection()
+            return
+        }
+        let oldAnchor = scrollTracker.captureAnchor(
+            visibleIDs: scrollTracker.displayedIDs,
+            viewportHeight: scrollTracker.viewportHeight
+        )
+        let answerSignature = currentAnswerSignature
+        if answerSignature.isEmpty {
+            stopSummaryReadyAffordance()
+        } else if answerSignature != observedAnswerSignature {
+            observedAnswerSignature = answerSignature
+            pendingSummaryReadyCheck = true
+        }
+
+        let rowsBefore = currentRows()
+        let keepIDs: [String?] = [oldAnchor?.id, selectedID]
+        let primaryNeedsExpansion = rowsBefore.requiresPrimaryExpansion(
+            toKeep: keepIDs,
+            expanded: showAllPrimary
+        )
+        let researchNeedsExpansion = !showsExpandedResearch
+            && rowsBefore.research.contains { row in keepIDs.contains(row.id) }
+        let partialNeedsExpansion = !showsExpandedPartials
+            && rowsBefore.partial.contains { row in keepIDs.contains(row.id) }
+        let willExpand = primaryNeedsExpansion || researchNeedsExpansion || partialNeedsExpansion
+        let wasSkipping = skipNextAnchorCapture
+
+        if !wasSkipping, pendingAnchorSnapshot == nil, let anchor = oldAnchor,
+           let captured = ReaderSearchAnchorPolicy.capture(
+               oldY: scrollTracker.currentY,
+               keyboardSelectionActive: keyboardSelectionActive,
+               anchor: anchor,
+               visibleIDs: scrollTracker.displayedIDs
+           ) {
+            pendingAnchorSnapshot = captured
+            pendingAnchorRetries = 0
+            scrollTracker.beginPendingAnchor()
+        }
+
+        var rows = rowsBefore
+        if willExpand {
+            // A prepend may push the anchored or selected row past the
+            // collapsed five-row preview. Expand first so the anchor resolves
+            // to the same row instead of a neighbor.
+            if primaryNeedsExpansion { showAllPrimary = true }
+            if researchNeedsExpansion { showResearchDisclosure = true }
+            if partialNeedsExpansion { showPartial = true }
+            skipNextAnchorCapture = true
+            rows = composedRows(
+                expanded: primaryNeedsExpansion ? true : showAllPrimary,
+                researchOpen: researchNeedsExpansion ? true : showsExpandedResearch,
+                partialOpen: partialNeedsExpansion ? true : showsExpandedPartials
+            )
+        } else {
+            skipNextAnchorCapture = false
+        }
+
+        scrollTracker.displayedIDs = rows.visible.map(\.id)
+        pruneKeyboardSelection(in: rows)
+        if pendingAnchorSnapshot != nil || pendingSummaryReadyCheck {
+            DispatchQueue.main.async { [self] in
+                applyPendingAnchorAndSummaryReady()
+            }
+        }
+    }
+
+    private func applyPendingAnchorAndSummaryReady() {
+        if let snapshot = pendingAnchorSnapshot {
+            let currentIDs = scrollTracker.displayedIDs
+            if let resolved = ReaderSearchAnchorPolicy.resolve(snapshot, currentVisibleIDs: currentIDs),
+               let currentOffset = scrollTracker.offset(for: resolved.id) {
+                pendingAnchorSnapshot = nil
+                pendingAnchorRetries = 0
+                if let corrected = ReaderSearchAnchorPolicy.correctedY(
+                    currentY: scrollTracker.currentY,
+                    savedOffset: snapshot.anchor.offset,
+                    currentOffset: currentOffset,
+                    maxY: scrollTracker.maxY,
+                    isDragging: scrollTracker.isDragging,
+                    userMoved: scrollTracker.userMovedSinceCapture
+                ) {
+                    if abs(corrected - scrollTracker.currentY) > 0.5 {
+                        scrollPosition.scrollTo(y: corrected)
+                    }
+                    scrollTracker.currentY = corrected
+                }
+            } else if pendingAnchorRetries < 2 {
+                // Newly expanded/prepended rows may not have reported their
+                // local frame yet. Retry briefly without touching selection.
+                pendingAnchorRetries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [self] in
+                    applyPendingAnchorAndSummaryReady()
+                }
+                return
+            } else {
+                pendingAnchorSnapshot = nil
+                pendingAnchorRetries = 0
+            }
+        }
+        if pendingSummaryReadyCheck {
+            pendingSummaryReadyCheck = false
+            let settled = scrollTracker.currentY
+            if ReaderSearchAnchorPolicy.shouldOfferReturnToSummary(settledY: settled) {
+                if !summaryReadyOffered {
+                    summaryReadyOffered = true
+                    onSummaryReadyChange(true)
+                }
+            } else if summaryReadyOffered {
+                summaryReadyOffered = false
+                onSummaryReadyChange(false)
+            }
+        }
+    }
+
+    private func abandonPendingConsent() {
+        pendingConsent = nil
+        if autoSearch.needsConsent {
+            autoSearch.reset()
+        }
+    }
+
+    private func clearTransientSurfaceState() {
+        pendingConsent = nil
+        archiveOpen = false
+        aiExpanded = false
+        selectedArchiveEntry = nil
+        archiveReplayOrigin = .archiveBrowser
+        archiveFilterFocused = false
+        selectedID = nil
+        keyboardSelectionActive = false
+        focusedRowID = nil
+        hoveredID = nil
+        insightExpanded = false
+        showAllPrimary = false
+        showPartial = false
+        showResearchDisclosure = false
+        pendingAnchorSnapshot = nil
+        pendingAnchorRetries = 0
+        pendingSummaryReadyCheck = false
+        skipNextAnchorCapture = false
+        summaryReadyOffered = false
+        lastAnnouncedFeedback = ""
+        if !trimmedQuery.isEmpty {
+            scrollPosition.scrollTo(y: 0)
+            scrollTracker.currentY = 0
+        }
+    }
+
+    private func reactivateSearchSurface() {
+        if QuickSearchRouting.usesLegacySurfaces {
+            activateIfNeeded()
+            return
+        }
+        autoSearch.revalidateEnvironment()
+        onSummaryReadyChange(false)
+        // Deactivation already cleared archive/AI overlays and pending consent.
+        // Re-activation resets only presentation state, so an archive request
+        // arriving in the same update as a tab switch is preserved.
+        pendingConsent = nil
+        selectedID = nil
+        keyboardSelectionActive = false
+        focusedRowID = nil
+        hoveredID = nil
+        insightExpanded = false
+        showAllPrimary = false
+        showPartial = false
+        showResearchDisclosure = false
+        pendingAnchorSnapshot = nil
+        pendingAnchorRetries = 0
+        pendingSummaryReadyCheck = false
+        skipNextAnchorCapture = false
+        summaryReadyOffered = false
+        lastAnnouncedFeedback = ""
+        observedAnswerSignature = currentAnswerSignature
+        scrollTracker.displayedIDs = currentRows().visible.map(\.id)
+        scrollToTop(animated: false)
+        activateIfNeeded()
+        if archiveOpen, selectedArchiveEntry == nil {
+            DispatchQueue.main.async { archiveFilterFocused = true }
+        }
     }
 
     // MARK: - Legacy routing (internal fallback)
@@ -2072,7 +4028,11 @@ struct QuickSearchContent: View {
                 entries: archiveController.entries,
                 query: model.query,
                 language: language,
-                onSelect: { selectedArchiveEntry = $0 },
+                onSelect: { entry in
+                    archiveReplayOrigin = .archiveBrowser
+                    selectedArchiveEntry = entry
+                    onSummaryReadyChange(false)
+                },
                 onCopy: { copy(AISearchArchiveView.restoredAnswer(for: $0).plainText(language)) },
                 onOpenSource: openArchivedSource,
                 onRemove: { pendingArchiveDeletion = $0 },
@@ -2433,6 +4393,136 @@ struct QuickSearchContent: View {
         }
     }
 
+    /// One submit runs the web lookup and the optional summary. There is no
+    /// mode picker and no second button: local rows are already on screen.
+    ///
+    /// Every entry point (Return, ⌘↩, the round arrow, the hidden shortcut)
+    /// converges here. The order is deliberate: visible search layer, native
+    /// IME state, non-empty query, live restriction, consent state, then
+    /// same-run busy. Repeated submits never stop or dispatch twice.
+    private func submitAutoSearch() {
+        guard isActive else { return }
+        if searchField.hasMarkedText || isComposing { return }
+        if QuickSearchRouting.usesLegacySurfaces {
+            submitWebSearch()
+            return
+        }
+        guard isPlainSearchPage else { return }
+        let query = trimmedQuery
+        guard !query.isEmpty else {
+            requestFieldFocus()
+            return
+        }
+        let restriction = ReaderAutoSearchIntentDetector.liveRestriction(
+            query: query,
+            isPrivate: privateReadingContext,
+            isOnline: networkOnline
+        )
+        guard restriction == nil else {
+            requestFieldFocus()
+            return
+        }
+        let consent = settings.readerAutoSearchConsent
+        if consent == .off || consent == .localOnly {
+            requestFieldFocus()
+            return
+        }
+        if autoSearch.needsConsent || pendingConsent != nil {
+            // The prompt is already waiting for an explicit choice. Repeating
+            // Return/⌘↩/arrow must not answer it or dispatch anything.
+            requestFieldFocus()
+            return
+        }
+        if isAutoBusy, autoSearch.isCurrentQuery(query) {
+            requestFieldFocus()
+            return
+        }
+        if autoSearch.isCurrentQuery(query),
+           autoSearch.notes.contains(.automaticBudgetUnavailable) {
+            // A spent daily search budget gets an explanation, not a retry loop.
+            requestFieldFocus()
+            return
+        }
+        insightExpanded = false
+        pendingSummaryReadyCheck = false
+        stopSummaryReadyAffordance()
+        if consent == .notAsked {
+            autoSearch.submit(
+                query: query,
+                settings: settings,
+                isPrivate: privateReadingContext,
+                localResults: autoSearchLocalResults()
+            )
+            pendingConsent = autoSearch.needsConsent
+                ? PendingConsent(
+                    query: query,
+                    inputRevision: inputRevision,
+                    sessionRevision: autoSearch.revision,
+                    queryIdentity: Self.queryIdentity(query)
+                )
+                : nil
+            requestFieldFocus()
+            return
+        }
+        skipNextAnchorCapture = true
+        pendingAnchorSnapshot = nil
+        autoSearch.submit(
+            query: query,
+            settings: settings,
+            isPrivate: privateReadingContext,
+            localResults: autoSearchLocalResults()
+        )
+        pendingConsent = nil
+        scrollToTop(animated: false)
+        // A mouse click on the submit control must not leave the rail without
+        // a first responder: typing, IME and the arrow keys keep working.
+        requestFieldFocus()
+    }
+
+    /// Snapshot of the rows already shown. The service only uses these for
+    /// URL de-duplication and the local-only signal; it never builds an index.
+    private func autoSearchLocalResults() -> [ReaderAutoSearchLocalResult] {
+        (model.localResults + model.localPartialResults).map { result in
+            let presentation = model.presentation(for: result)
+            let url = presentation?.identityKey
+                ?? Self.allowedReaderURL(for: result)?.absoluteString
+            switch result {
+            case .news(let item):
+                return ReaderAutoSearchLocalResult(
+                    id: result.id,
+                    title: item.displayTitle,
+                    url: url ?? item.url,
+                    subtitle: item.source.displayName,
+                    kind: .news
+                )
+            case .readerHistory(let entry):
+                return ReaderAutoSearchLocalResult(
+                    id: result.id,
+                    title: entry.title,
+                    url: url ?? entry.url,
+                    subtitle: entry.host,
+                    kind: .history
+                )
+            case .archive(let entry):
+                return ReaderAutoSearchLocalResult(
+                    id: result.id,
+                    title: entry.query,
+                    url: entry.pageURL,
+                    subtitle: entry.pageTitle,
+                    kind: .archive
+                )
+            case .workspace:
+                return ReaderAutoSearchLocalResult(
+                    id: result.id,
+                    title: resultTitle(result),
+                    url: presentation?.identityKey,
+                    subtitle: presentation?.sourceName,
+                    kind: .workspace
+                )
+            }
+        }
+    }
+
     private func cancelWebWork(clearCompleted: Bool) {
         webTask?.cancel()
         webTask = nil
@@ -2446,6 +4536,23 @@ struct QuickSearchContent: View {
     /// so coming back does not require another ticket.
     private func pauseWebWork() {
         cancelWebWork(clearCompleted: false)
+    }
+
+    private func pauseAutoSearch() {
+        autoSearch.cancel(preserveResults: true)
+    }
+
+    private func pruneKeyboardSelection(in rows: ReaderSearchRows? = nil) {
+        guard let selectedID else { return }
+        if !QuickSearchRouting.usesLegacySurfaces {
+            let current = rows ?? currentRows()
+            guard current.row(id: selectedID) == nil else { return }
+        } else {
+            guard !navigableIDs.contains(selectedID) else { return }
+        }
+        self.selectedID = nil
+        keyboardSelectionActive = false
+        if focusedRowID == selectedID { focusedRowID = nil }
     }
 
     private func preserveWebWorkAcrossClose() {
@@ -2533,6 +4640,15 @@ struct QuickSearchContent: View {
         }
     }
 
+    /// The same window in the reader's words: "近 30 天" / "Last 30 days".
+    private static func recencyWindowLabel(_ recency: SearchRecency, language: AppLanguage) -> String {
+        if recency == .all {
+            return L10n.string("reader.quickSearch.webWindowAny", language: language)
+        }
+        return L10n.string("reader.quickSearch.webWindowPrefix", language: language)
+            + " " + recencyLabel(recency, language: language)
+    }
+
     private static func widerRecency(after recency: SearchRecency) -> SearchRecency? {
         switch recency {
         case .day: return .week
@@ -2596,7 +4712,7 @@ struct QuickSearchContent: View {
                     length: range.location - cursor
                 )))
             }
-            output = output + Text(string.substring(with: range)).bold().foregroundColor(.accentColor)
+            output = output + Text(string.substring(with: range)).bold().foregroundStyle(Color.accentColor)
             cursor = range.upperBound
         }
         if cursor < string.length {
@@ -2606,7 +4722,101 @@ struct QuickSearchContent: View {
     }
 }
 
+// MARK: - Search input helpers
+
+private struct PendingConsent: Equatable {
+    let query: String
+    let inputRevision: Int
+    let sessionRevision: Int
+    let queryIdentity: String
+}
+
+private enum ArchiveReplayOrigin: Equatable {
+    case archiveBrowser
+    case row(String)
+}
+
+private struct ReaderSearchRowFrame: Equatable, Sendable {
+    let minY: CGFloat
+    let maxY: CGFloat
+}
+
+private struct ReaderSearchScrollMetrics: Equatable, Sendable {
+    let y: CGFloat
+    let maxY: CGFloat
+    let viewportHeight: CGFloat
+}
+
+/// View-owned scroll geometry. It is intentionally not observable: geometry
+/// callbacks update it on the main thread without invalidating the row body
+/// on every scroll tick.
+private final class ReaderSearchScrollTracker {
+    var displayedIDs: [String] = []
+    var currentY: CGFloat = 0
+    var maxY: CGFloat = 0
+    var viewportHeight: CGFloat = 0
+    private(set) var isDragging = false
+    private(set) var userMovedSinceCapture = false
+    private var frames: [String: ReaderSearchRowFrame] = [:]
+
+    func updateFrame(id: String, minY: CGFloat, maxY: CGFloat) {
+        frames[id] = ReaderSearchRowFrame(minY: minY, maxY: maxY)
+    }
+
+    func updateScroll(y: CGFloat, maxY: CGFloat, viewportHeight: CGFloat, oldY: CGFloat, hasPendingAnchor: Bool) {
+        if hasPendingAnchor, isDragging, abs(y - currentY) > 0.5 {
+            userMovedSinceCapture = true
+        }
+        currentY = y
+        self.maxY = maxY
+        self.viewportHeight = viewportHeight
+    }
+
+    func setDragging(_ dragging: Bool, hasPendingAnchor: Bool) {
+        isDragging = dragging
+        if dragging, hasPendingAnchor {
+            userMovedSinceCapture = true
+        }
+    }
+
+    func beginPendingAnchor() {
+        userMovedSinceCapture = false
+    }
+
+    func captureAnchor(visibleIDs: [String], viewportHeight: CGFloat) -> ReaderSearchReadingAnchor? {
+        for id in visibleIDs {
+            guard let frame = frames[id] else { continue }
+            if frame.maxY > 0 {
+                return ReaderSearchReadingAnchor(id: id, offset: frame.minY)
+            }
+        }
+        if let first = visibleIDs.first, let frame = frames[first] {
+            return ReaderSearchReadingAnchor(id: first, offset: frame.minY)
+        }
+        return nil
+    }
+
+    func offset(for id: String) -> CGFloat? {
+        frames[id]?.minY
+    }
+
+    func isRowVisible(_ id: String, viewportHeight: CGFloat) -> Bool {
+        guard let frame = frames[id] else { return false }
+        let height = viewportHeight > 0 ? viewportHeight : self.viewportHeight
+        return frame.maxY > 0 && frame.minY < height
+    }
+}
+
 // MARK: - Native search field
+
+@MainActor
+private final class SearchFieldReference {
+    weak var field: NSSearchField?
+
+    var hasMarkedText: Bool {
+        (field?.currentEditor() as? NSTextView)?.hasMarkedText() == true
+    }
+}
 
 /// A native search field so ↑/↓, Return, ⌘↩ and Escape are real key commands,
 /// not text-field guesses. IME composition consumes its own keys first, so a
@@ -2622,6 +4832,9 @@ private struct QuickSearchInput: NSViewRepresentable {
     let onWebSubmit: () -> Void
     let onMoveSelection: (Int) -> Void
     let onEscape: () -> Void
+    let onCompositionChange: (Bool) -> Void
+    let onFocusChange: (Bool) -> Void
+    let reference: SearchFieldReference
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -2629,6 +4842,7 @@ private struct QuickSearchInput: NSViewRepresentable {
 
     func makeNSView(context: Context) -> QuickSearchField {
         let field = QuickSearchField()
+        reference.field = field
         field.delegate = context.coordinator
         field.placeholderString = placeholder
         field.setAccessibilityLabel(accessibilityLabel)
@@ -2636,13 +4850,21 @@ private struct QuickSearchInput: NSViewRepresentable {
         field.toolTip = help
         field.sendsSearchStringImmediately = true
         field.sendsWholeSearchString = false
-        field.focusRingType = .exterior
-        field.font = .systemFont(ofSize: 13)
+        // The outer SwiftUI shell draws the focus ring around the whole field.
+        field.focusRingType = .none
+        field.isBordered = false
+        field.drawsBackground = false
+        field.backgroundColor = .clear
+        field.font = .systemFont(ofSize: 14, weight: .regular)
+        field.controlSize = .regular
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.target = context.coordinator
         field.action = #selector(Coordinator.searchAction(_:))
         field.onCommandReturn = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onWebSubmit()
+        }
+        field.onAbortEditing = { [weak coordinator = context.coordinator, weak field] in
+            coordinator?.willAbortEditing(field)
         }
         return field
     }
@@ -2656,6 +4878,7 @@ private struct QuickSearchInput: NSViewRepresentable {
         nsView.onCommandReturn = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onWebSubmit()
         }
+        context.coordinator.observeWindowIfNeeded(nsView.window)
         // Never overwrite marked text: the field editor owns the composition
         // until the input method commits it.
         if (nsView.currentEditor() as? NSTextView)?.hasMarkedText() != true,
@@ -2664,6 +4887,7 @@ private struct QuickSearchInput: NSViewRepresentable {
         }
         if isFocused, context.coordinator.lastFocusRequest != focusRequest {
             context.coordinator.lastFocusRequest = focusRequest
+            context.coordinator.lastIsFocused = true
             if let window = nsView.window {
                 if window.firstResponder !== nsView.currentEditor() {
                     window.makeFirstResponder(nsView)
@@ -2674,19 +4898,37 @@ private struct QuickSearchInput: NSViewRepresentable {
                 nsView.wantsFocus = true
             }
         } else if !isFocused {
+            // Release the field editor only when this view actually owned
+            // focus. Resigning on every update fights the user's click: a
+            // click focuses the field, SwiftUI re-renders, and the next
+            // update would immediately take focus away again.
+            let wasFocused = context.coordinator.lastIsFocused
+            context.coordinator.lastIsFocused = false
             nsView.wantsFocus = false
-            if let editor = nsView.currentEditor(),
-               nsView.window?.firstResponder === editor {
-                nsView.window?.makeFirstResponder(nil)
+            if wasFocused {
+                if let editor = nsView.currentEditor(),
+                   nsView.window?.firstResponder === editor {
+                    nsView.window?.makeFirstResponder(nil)
+                }
             }
+        } else {
+            context.coordinator.lastIsFocused = true
         }
     }
 
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var parent: QuickSearchInput
         var lastFocusRequest = -1
+        /// Whether the field editor currently belongs to this field. Focus is
+        /// released only on a real true→false transition, never on every
+        /// re-render.
+        var lastIsFocused = false
+        private var lastComposing = false
+        private var didAbortEditing = false
+        private var reportedEditorFocus = false
         private weak var observedField: NSSearchField?
         private weak var observedEditor: NSTextView?
+        private weak var observedWindow: NSWindow?
 
         init(parent: QuickSearchInput) {
             self.parent = parent
@@ -2696,9 +4938,24 @@ private struct QuickSearchInput: NSViewRepresentable {
             NotificationCenter.default.removeObserver(self)
         }
 
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            didAbortEditing = false
+            observeCompositionEnd(in: field)
+            reportComposition(in: field)
+            reportFocus(true)
+        }
+
+        func willAbortEditing(_ field: QuickSearchField?) {
+            didAbortEditing = true
+            if let field { reportComposition(in: field) }
+        }
+
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSSearchField else { return }
+            guard !didAbortEditing else { return }
             observeCompositionEnd(in: field)
+            reportComposition(in: field)
             // An active input method owns the field's marked text. Keep the
             // draft in the field and leave the search model untouched until
             // the composition is committed or discarded.
@@ -2708,17 +4965,114 @@ private struct QuickSearchInput: NSViewRepresentable {
 
         func controlTextDidEndEditing(_ notification: Notification) {
             guard let field = notification.object as? NSSearchField else { return }
-            syncText(from: field)
+            if didAbortEditing {
+                // Abort discards the edited/composed text; restore the last
+                // committed binding instead of publishing the discarded pinyin.
+                field.stringValue = parent.text
+                finishComposition()
+                reportFocus(false)
+                return
+            }
+            // A field editor that ends while an IME composition was active
+            // discards the uncommitted romanization. The editor may already
+            // report no marked text by the time this notification arrives, so
+            // use the tracked composition state rather than the live editor.
+            if !lastComposing, !isComposing(in: field) {
+                syncText(from: field)
+            }
+            // Ending editing discards any in-flight composition; the view must
+            // not stay stuck in the composing state after the editor is gone.
+            finishComposition()
+            reportFocus(false)
+        }
+
+        private func finishComposition() {
+            guard lastComposing else { return }
+            lastComposing = false
+            let callback = parent.onCompositionChange
+            DispatchQueue.main.async { callback(false) }
         }
 
         /// Covers the search field's own cancel button, which changes the
         /// string outside the normal text-change notification path.
         @objc func searchAction(_ sender: NSSearchField) {
+            guard !didAbortEditing else { return }
+            // `sendsSearchStringImmediately` fires this action on every
+            // keystroke. While the input method is composing, `stringValue`
+            // holds the romanization, so syncing it here would publish
+            // "pingguo" as the query and make SwiftUI re-render in the middle
+            // of the composition. The committed text arrives through
+            // `controlTextDidChange` or `editorTextDidChange`.
+            reportComposition(in: sender)
+            guard !isComposing(in: sender) else { return }
             syncText(from: sender)
         }
 
         private func isComposing(in field: NSSearchField) -> Bool {
             (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        }
+
+        /// Reports only boolean transitions. SwiftUI never sees the uncommitted
+        /// romanization, only that an IME owns the editor right now.
+        private func reportComposition(in field: NSSearchField) {
+            let composing = isComposing(in: field)
+            guard composing != lastComposing else { return }
+            lastComposing = composing
+            let callback = parent.onCompositionChange
+            DispatchQueue.main.async { callback(composing) }
+        }
+
+        private func reportFocus(_ focused: Bool) {
+            guard focused != reportedEditorFocus else { return }
+            reportedEditorFocus = focused
+            let callback = parent.onFocusChange
+            DispatchQueue.main.async { callback(focused) }
+        }
+
+        func observeWindowIfNeeded(_ window: NSWindow?) {
+            guard observedWindow !== window else { return }
+            if let old = observedWindow {
+                NotificationCenter.default.removeObserver(
+                    self,
+                    name: NSWindow.didResignKeyNotification,
+                    object: old
+                )
+                NotificationCenter.default.removeObserver(
+                    self,
+                    name: NSWindow.didBecomeKeyNotification,
+                    object: old
+                )
+            }
+            observedWindow = window
+            guard let window else {
+                if reportedEditorFocus { reportFocus(false) }
+                return
+            }
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowDidResignKey(_:)),
+                name: NSWindow.didResignKeyNotification,
+                object: window
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowDidBecomeKey(_:)),
+                name: NSWindow.didBecomeKeyNotification,
+                object: window
+            )
+        }
+
+        @objc private func windowDidResignKey(_ notification: Notification) {
+            reportFocus(false)
+        }
+
+        @objc private func windowDidBecomeKey(_ notification: Notification) {
+            guard let window = observedWindow,
+                  let field = observedField,
+                  let editor = field.currentEditor(),
+                  window.firstResponder === editor
+            else { return }
+            reportFocus(true)
         }
 
         /// A candidate pick or a discarded composition can end without another
@@ -2745,9 +5099,13 @@ private struct QuickSearchInput: NSViewRepresentable {
         }
 
         @objc private func editorTextDidChange(_ notification: Notification) {
-            guard let editor = notification.object as? NSTextView,
-                  !editor.hasMarkedText(),
-                  let field = observedField else { return }
+            guard !didAbortEditing,
+                  let editor = notification.object as? NSTextView,
+                  let field = observedField,
+                  field.currentEditor() === editor
+            else { return }
+            reportComposition(in: field)
+            guard !editor.hasMarkedText() else { return }
             syncText(from: field)
         }
 
@@ -2794,7 +5152,20 @@ private struct QuickSearchInput: NSViewRepresentable {
 
 private final class QuickSearchField: NSSearchField {
     var onCommandReturn: (() -> Void)?
+    var onAbortEditing: (() -> Void)?
     var wantsFocus = false
+
+    /// The borderless field is laid out as the exact frame SwiftUI assigns.
+    /// AppKit's default search-field alignment inset would otherwise expand the
+    /// view 2pt past each edge of the rail's 16pt inset.
+    override var alignmentRectInsets: NSEdgeInsets {
+        NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+
+    override func abortEditing() -> Bool {
+        onAbortEditing?()
+        return super.abortEditing()
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -2821,22 +5192,136 @@ private final class QuickSearchField: NSSearchField {
     }
 }
 
+// MARK: - Submit arrow
+
+/// The single accent control beside the native search field. It is deliberately
+/// not focusable: clicking it must never take the field editor away from typing
+/// or an active Chinese composition. The visual circle is 24pt inside a 30pt
+/// hit frame; the arrow and stop icons share one fixed frame so they never shift.
+private struct QuickSearchSubmitArrow: View {
+    let isBusy: Bool
+    let isEnabled: Bool
+    let language: AppLanguage
+    let helpText: String
+    let action: () -> Void
+
+    @Environment(\.newsBarTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var hovered = false
+
+    private var retro: Bool { theme == .retroEditorial }
+    private var increasedContrast: Bool { colorSchemeContrast == .increased }
+    private var active: Bool { isEnabled || isBusy }
+
+    private var backgroundFill: Color {
+        if !active {
+            return retro
+                ? RetroEditorialTokens.ink.opacity(0.08)
+                : Color(nsColor: .quaternaryLabelColor).opacity(0.45)
+        }
+        if increasedContrast && !retro { return Color(nsColor: .labelColor) }
+        return retro ? RetroEditorialTokens.brick : Color(nsColor: .controlAccentColor)
+    }
+
+    private var foregroundColor: Color {
+        if !active {
+            return retro
+                ? RetroEditorialTokens.fadedInk
+                : Color(nsColor: .secondaryLabelColor)
+        }
+        if retro { return RetroEditorialTokens.raisedPaper }
+        if increasedContrast && !retro { return Color(nsColor: .controlBackgroundColor) }
+        guard let nsColor = NSColor.controlAccentColor.usingColorSpace(.sRGB) else {
+            return Color.white
+        }
+        let luminance = 0.2126 * linear(nsColor.redComponent)
+            + 0.7152 * linear(nsColor.greenComponent)
+            + 0.0722 * linear(nsColor.blueComponent)
+        // Light system accents (yellow, orange) need dark ink for contrast;
+        // darker accents keep white. This avoids an all-white arrow regardless
+        // of the user's accent color.
+        return luminance > 0.52 ? Color.black.opacity(0.86) : Color.white
+    }
+
+    private func linear(_ component: CGFloat) -> CGFloat {
+        let value = Double(component)
+        let linearValue = value <= 0.03928
+            ? value / 12.92
+            : pow((value + 0.055) / 1.055, 2.4)
+        return CGFloat(linearValue)
+    }
+
+    private var circleShape: EditorialSurfaceShape {
+        EditorialSurfaceShape(
+            cornerRadius: retro ? 1 : ReaderSearchMetrics.submitVisualDiameter / 2,
+            isRetro: retro
+        )
+    }
+
+    private var iconName: String { isBusy ? "stop.fill" : "arrow.right" }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                circleShape
+                    .fill(backgroundFill)
+                    .frame(
+                        width: ReaderSearchMetrics.submitVisualDiameter,
+                        height: ReaderSearchMetrics.submitVisualDiameter
+                    )
+                    .overlay {
+                        if increasedContrast, active {
+                            circleShape.strokeBorder(
+                                retro ? RetroEditorialTokens.raisedPaper : Color.black.opacity(0.45),
+                                lineWidth: 1
+                            )
+                            .frame(
+                                width: ReaderSearchMetrics.submitVisualDiameter,
+                                height: ReaderSearchMetrics.submitVisualDiameter
+                            )
+                        }
+                    }
+                Image(systemName: iconName)
+                    .font(.system(size: isBusy ? 12 : 13, weight: .medium))
+                    .foregroundStyle(foregroundColor)
+                    .frame(
+                        width: ReaderSearchMetrics.submitVisualDiameter,
+                        height: ReaderSearchMetrics.submitVisualDiameter
+                    )
+            }
+            .frame(
+                width: ReaderSearchMetrics.submitHitSize,
+                height: ReaderSearchMetrics.submitHitSize
+            )
+            .contentShape(Rectangle())
+            .brightness(active && hovered ? -0.05 : 0)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .disabled(!isEnabled)
+        .onHover { hovering in
+            hovered = hovering
+        }
+        .animation(reduceMotion ? nil : DashboardMotion.micro, value: hovered)
+        .accessibilityLabel(helpText)
+        .help(helpText)
+    }
+}
+
 // MARK: - Row presentation
 
 private struct QuickSearchRowContent: View {
-    let icon: String
     let title: Text
     let snippet: Text?
     let source: String
     let dateText: String?
-    let readState: QuickSearchReadState
-    let badges: [QuickSearchBadge]
     let isSelected: Bool
     let isHovered: Bool
     let duplicateCount: Int
-    let language: AppLanguage
 
     @Environment(\.newsBarTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var retro: Bool { theme == .retroEditorial }
     private var rowShape: EditorialSurfaceShape {
         EditorialSurfaceShape(cornerRadius: 8, isRetro: retro)
@@ -2856,68 +5341,41 @@ private struct QuickSearchRowContent: View {
             ? RetroEditorialTokens.rule.opacity(0.55)
             : Color.accentColor.opacity(0.45)
     }
+    private var meta: String {
+        [source, dateText].compactMap { value in
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }.joined(separator: " · ")
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 7) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 13)
-                .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 3) {
+            title
+                .font(.callout.weight(.semibold))
+                .fontDesign(retro ? .serif : .default)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
 
-            VStack(alignment: .leading, spacing: 3) {
-                title
-                    .font(.callout.weight(.medium))
-                    .fontDesign(retro ? .serif : .default)
+            if let snippet {
+                snippet
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
+            }
 
-                if let snippet {
-                    snippet
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-
+            if !meta.isEmpty || duplicateCount > 0 {
                 HStack(spacing: 4) {
-                    if !source.isEmpty {
-                        Text(source)
+                    if !meta.isEmpty {
+                        Text(meta)
                             .lineLimit(1)
-                    }
-                    if let dateText {
-                        if !source.isEmpty { Text("·") }
-                        Text(dateText)
-                            .lineLimit(1)
-                    }
-                    if readState != .unknown {
-                        if !source.isEmpty || dateText != nil { Text("·") }
-                        if readState == .unread {
-                            Circle()
-                                .fill(Color.accentColor)
-                                .frame(width: 4, height: 4)
-                                .accessibilityHidden(true)
-                        }
-                        Text(L10n.string(
-                            readState == .read
-                                ? "reader.quickSearch.read"
-                                : "reader.quickSearch.unread",
-                            language: language
-                        ))
-                        .lineLimit(1)
-                    }
-                    ForEach(badges) { badge in
-                        Text(badge.text)
-                            .lineLimit(1)
-                            .foregroundStyle(badge.tone == .warning
-                                             ? Color.orange
-                                             : (badge.tone == .accent ? Color.accentColor : Color.secondary))
+                            .truncationMode(.tail)
                     }
                     Spacer(minLength: 0)
                     if duplicateCount > 0 {
                         // The interactive menu is overlaid by the parent; this
                         // reserves room so the meta line never sits under it.
-                        Spacer().frame(width: 62)
+                        Spacer().frame(width: 58)
                     }
                 }
                 .font(.caption2)
@@ -2925,14 +5383,15 @@ private struct QuickSearchRowContent: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 7)
-        .padding(.leading, 8)
-        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .background(rowFill, in: rowShape)
         .overlay {
             rowShape
                 .strokeBorder(rowBorder, lineWidth: 1)
         }
+        .animation(reduceMotion ? nil : DashboardMotion.micro, value: isHovered)
+        .animation(reduceMotion ? nil : DashboardMotion.micro, value: isSelected)
     }
 }

@@ -76,6 +76,27 @@ struct AutomaticSearchUsage: Sendable, Equatable {
     var dailyLimit: Int
 }
 
+/// Result of the short synchronous gate evaluated inside the quota actor's
+/// commit critical section. The gate checks run/scope liveness, cancellation
+/// and the attempt ticket without performing any await.
+enum SearchRunGateDecision: Sendable, Equatable {
+    case granted
+    case unauthorized
+    case cancelled
+    case budgetExhausted
+}
+
+/// Outcome of the single runOnly transport-dispatch commit. Only `.committed`
+/// means the caller may send; every denial leaves ticket and quota untouched.
+enum SearchQuotaCommitResult: Sendable, Equatable {
+    case committed
+    case automaticDailyCap
+    case quotaExhausted
+    case unauthorized
+    case cancelled
+    case budgetExhausted
+}
+
 /// What the persisted ledger looked like when this process loaded it.
 ///
 /// `missing` is a normal first launch: there is nothing to trust yet, so the
@@ -363,6 +384,113 @@ actor SearchQuotaStore {
             countedWhileReadFailed = true
         }
         return true
+    }
+
+    /// Single atomic dispatch commit for `.runOnly` search traffic.
+    ///
+    /// All quota windows, the automatic daily counter and the attempt ticket
+    /// are committed only after authorization/cancellation checks have passed
+    /// and immediately before the real transport send. Quota preconditions and
+    /// the short synchronous `gate` run in one actor-isolated critical section
+    /// with no `await`: a quota refusal, cancellation, revocation or ticket
+    /// exhaustion returns before any mutation. A durable automatic write
+    /// failure rolls back both the counters and the ticket via `rollback()`.
+    /// The historical `consume` path used by `.shared` callers is unchanged.
+    func commitTransportDispatch(
+        for provider: SearchProviderID,
+        keyed: Bool,
+        trafficClass: SearchTrafficClass = .manual,
+        automaticDailyLimit: Int? = nil,
+        gate: @escaping @Sendable () -> SearchRunGateDecision,
+        rollback: @escaping @Sendable () -> Void
+    ) -> SearchQuotaCommitResult {
+        let date = now()
+        loadIfNeeded()
+        retryLedgerIfPossible()
+        if trafficClass.isAutomatic, ledgerState.blocksAutomaticTraffic {
+            return automaticCommitDenial(
+                trafficClass: trafficClass,
+                automaticDailyLimit: automaticDailyLimit
+            )
+        }
+        rollAutomaticDay(to: date)
+        if trafficClass.countsTowardAutomaticSearchCap,
+           let automaticDailyLimit,
+           automaticSearchCount >= automaticDailyLimit {
+            return .automaticDailyCap
+        }
+        var window = windows[provider] ?? .empty(at: date, calendar: calendar)
+        window.roll(to: date, calendar: calendar)
+        let limit = SearchRateLimits.limit(for: provider, keyed: keyed)
+        if let perMinute = limit.perMinute, window.minuteCount >= perMinute {
+            return .quotaExhausted
+        }
+        if let perHour = limit.perHour, window.hourCount >= perHour {
+            return .quotaExhausted
+        }
+        if let perDay = limit.perDay {
+            if trafficClass.isAutomatic {
+                let manualReserve = perDay / 2
+                let unspentManualReserve = max(0, manualReserve - window.manualDayCount)
+                if window.dayCount + 1 + unspentManualReserve > perDay {
+                    return .quotaExhausted
+                }
+            } else if window.dayCount >= perDay {
+                return .quotaExhausted
+            }
+        }
+        if let perMonth = limit.perMonth, window.monthCount >= perMonth {
+            return .quotaExhausted
+        }
+
+        switch gate() {
+        case .granted:
+            break
+        case .unauthorized:
+            return .unauthorized
+        case .cancelled:
+            return .cancelled
+        case .budgetExhausted:
+            return .budgetExhausted
+        }
+
+        let previousWindow = windows[provider]
+        let previousAutomaticSearchCount = automaticSearchCount
+        window.minuteCount += 1
+        window.hourCount += 1
+        window.dayCount += 1
+        if trafficClass.isAutomatic { window.automaticDayCount += 1 }
+        else { window.manualDayCount += 1 }
+        window.monthCount += 1
+        windows[provider] = window
+        if trafficClass.countsTowardAutomaticSearchCap { automaticSearchCount += 1 }
+        if !persist(), trafficClass.isAutomatic {
+            if let previousWindow {
+                windows[provider] = previousWindow
+            } else {
+                windows.removeValue(forKey: provider)
+            }
+            automaticSearchCount = previousAutomaticSearchCount
+            rollback()
+            return automaticCommitDenial(
+                trafficClass: trafficClass,
+                automaticDailyLimit: automaticDailyLimit
+            )
+        }
+        if ledgerState == .ioUnavailable {
+            countedWhileReadFailed = true
+        }
+        return .committed
+    }
+
+    private func automaticCommitDenial(
+        trafficClass: SearchTrafficClass,
+        automaticDailyLimit: Int?
+    ) -> SearchQuotaCommitResult {
+        if trafficClass.countsTowardAutomaticSearchCap, automaticDailyLimit != nil {
+            return .automaticDailyCap
+        }
+        return .quotaExhausted
     }
 
     func automaticSearchUsage(limit: Int) -> AutomaticSearchUsage {

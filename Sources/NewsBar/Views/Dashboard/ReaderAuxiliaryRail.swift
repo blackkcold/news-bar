@@ -9,6 +9,7 @@ struct ReaderAuxiliaryRail: View {
     @Bindable var auxiliary: ReaderAuxiliaryModel
     @Bindable var searchModel: AISearchPanelModel
     let quickSearchModel: QuickSearchModel
+    let autoSearchModel: ReaderAutoSearchSessionModel
     let archiveController: AISearchArchiveController
     let activeNewsItems: [NewsItem]
     let readingHistory: [ReaderHistoryEntry]
@@ -31,19 +32,72 @@ struct ReaderAuxiliaryRail: View {
 
     @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.newsBarTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     @FocusState private var overviewFocused: Bool
+    /// Raised by the header's More menu. The search surface owns the archive
+    /// state, so the rail only asks it to open rather than duplicating it.
+    @State private var archiveRequest = 0
+    /// Transient return-to-summary affordance. It is not owned by the session:
+    /// switching tab, closing, changing the query or stopping hides it.
+    @State private var summaryReady = false
+    @State private var returnToSummaryRequest = 0
+    /// The child reports whether it is on its normal search page. Archive
+    /// replay/browser, the AI layer and legacy surfaces keep the old chrome.
+    @State private var isPlainSearchPage = !QuickSearchRouting.usesLegacySurfaces
 
-    private static let headerHeight: CGFloat = 44
+    private static let legacyHeaderHeight: CGFloat = 44
 
-    private var english: Bool { language == .en }
+    private var isRetro: Bool { theme == .retroEditorial }
+    private var increasedContrast: Bool { colorSchemeContrast == .increased }
+
+    /// Modern/paper normal search uses the 96pt single-material chrome. The
+    /// overview, archive replay/browser, AI layer and legacy surfaces keep the
+    /// historical header and panel surface.
+    private var usesSearchChrome: Bool {
+        auxiliary.tab == .search
+            && isPlainSearchPage
+            && !QuickSearchRouting.usesLegacySurfaces
+    }
 
     var body: some View {
         GeometryReader { proxy in
+            let searchChrome = usesSearchChrome
+            let surface = ReaderSearchSurface.resolve(
+                retro: isRetro,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: increasedContrast,
+                glassAvailable: ReaderSearchSurface.systemGlassAvailable
+            )
+            let corner: CGFloat = searchChrome ? (isRetro ? 0 : 20) : (isRetro ? 0 : 12)
+            let shellShape = EditorialSurfaceShape(cornerRadius: corner, isRetro: isRetro)
+            let topShape = ReaderSearchTopShape(cornerRadius: isRetro ? 0 : 20, isRetro: isRetro)
+            let baseFill: Color = isRetro
+                ? (searchChrome ? RetroEditorialTokens.paper : RetroEditorialTokens.raisedPaper)
+                : Color(nsColor: .textBackgroundColor)
+            let available = searchChrome
+                ? max(160, proxy.size.height - ReaderSearchMetrics.headerHeight)
+                : max(240, proxy.size.height - Self.legacyHeaderHeight - 25)
+
             VStack(spacing: 0) {
-                header
-                Divider()
+                if searchChrome {
+                    searchTopRow
+                } else {
+                    VStack(spacing: 0) {
+                        legacyHeader
+                        Divider()
+                    }
+                }
+
+                // The search surface stays at this exact structural position
+                // across normal search, archive replay/browser, the AI layer
+                // and legacy surfaces, so its native field and view state are
+                // never rebuilt when the rail chrome switches.
                 ZStack {
-                    searchPane(availableHeight: max(240, proxy.size.height - Self.headerHeight - 25))
+                    searchPane(availableHeight: available, customChrome: searchChrome)
                         .opacity(auxiliary.tab == .search ? 1 : 0)
                         .allowsHitTesting(auxiliary.tab == .search)
                         .accessibilityHidden(auxiliary.tab != .search)
@@ -52,21 +106,58 @@ struct ReaderAuxiliaryRail: View {
                         .allowsHitTesting(auxiliary.tab == .overview)
                         .accessibilityHidden(auxiliary.tab != .overview)
                 }
+                .padding(.horizontal, searchChrome ? ReaderSearchMetrics.horizontalInset : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(
                     reduceMotion ? DashboardMotion.reduced : .easeInOut(duration: 0.12),
                     value: auxiliary.tab
                 )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background {
+                ZStack(alignment: .top) {
+                    railBaseBackground(
+                        searchChrome: searchChrome,
+                        shape: shellShape,
+                        baseFill: baseFill
+                    )
+                    if searchChrome {
+                        ReaderSearchTopBackground(
+                            surface: surface,
+                            shape: topShape,
+                            increasedContrast: increasedContrast
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: ReaderSearchMetrics.headerHeight)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                    }
+                }
+            }
+            .clipShape(shellShape)
+            .overlay {
+                railBorder(
+                    searchChrome: searchChrome,
+                    surface: surface,
+                    shape: shellShape
+                )
+                .allowsHitTesting(false)
+            }
+            .shadow(
+                color: isRetro ? .clear : .black.opacity(0.16),
+                radius: isRetro ? 0 : (isDocked ? 10 : 18),
+                x: isRetro ? 0 : (isDocked ? -3 : -6),
+                y: 0
+            )
+            .background {
+                if isRetro {
+                    Rectangle()
+                        .fill(RetroEditorialTokens.ink.opacity(0.7))
+                        .offset(x: 3, y: 3)
+                }
+            }
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .floatingPanelSurface(
-            RoundedRectangle(cornerRadius: 12, style: .continuous),
-            shadowRadius: isDocked ? 10 : 18,
-            shadowX: isDocked ? -3 : -6,
-            shadowY: 0
-        )
         .background(escapeButton)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.string("reader.auxiliary.label", language: language))
@@ -74,9 +165,60 @@ struct ReaderAuxiliaryRail: View {
             isDocked ? "reader.auxiliary.docked" : "reader.auxiliary.overlay",
             language: language
         ))
+        .onChange(of: auxiliary.tab) { _, tab in
+            if tab != .search {
+                summaryReady = false
+            }
+        }
+        .onChange(of: isActiveTab) { _, active in
+            if !active { summaryReady = false }
+        }
     }
 
-    private var header: some View {
+    @ViewBuilder
+    private func railBaseBackground<S: InsettableShape>(
+        searchChrome: Bool,
+        shape: S,
+        baseFill: Color
+    ) -> some View {
+        if searchChrome {
+            if isRetro {
+                Rectangle().fill(baseFill)
+            } else {
+                shape.fill(baseFill)
+            }
+        } else if isRetro {
+            Rectangle().fill(baseFill)
+        } else {
+            shape.fill(.regularMaterial)
+        }
+    }
+
+    @ViewBuilder
+    private func railBorder<S: InsettableShape>(
+        searchChrome: Bool,
+        surface: ReaderSearchSurface,
+        shape: S
+    ) -> some View {
+        if isRetro {
+            shape.strokeBorder(RetroEditorialTokens.ink, lineWidth: 1.2)
+        } else if searchChrome {
+            if surface == .opaque || increasedContrast {
+                shape.strokeBorder(
+                    increasedContrast
+                        ? Color(nsColor: .labelColor).opacity(0.55)
+                        : Color(nsColor: .separatorColor).opacity(0.55),
+                    lineWidth: 1
+                )
+            }
+        } else {
+            shape.strokeBorder(.quaternary, lineWidth: 1)
+        }
+    }
+
+    // MARK: - Normal search top row (8 + 32 + 8 = 48pt)
+
+    private var searchTopRow: some View {
         HStack(spacing: 8) {
             Picker(
                 L10n.string("reader.auxiliary.label", language: language),
@@ -92,65 +234,159 @@ struct ReaderAuxiliaryRail: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 196)
-
-            statusDot
+            .controlSize(.small)
+            .frame(width: 150)
 
             Spacer(minLength: 0)
+
+            if summaryReady {
+                summaryReadyButton
+            }
+
+            moreMenuButton
+            closeButton
+        }
+        .frame(height: ReaderSearchMetrics.segmentRowHeight)
+        .padding(.top, ReaderSearchMetrics.topInset)
+        .padding(.bottom, ReaderSearchMetrics.rowSpacing)
+        .padding(.horizontal, ReaderSearchMetrics.horizontalInset)
+    }
+
+    private var summaryReadyButton: some View {
+        Button {
+            returnToSummary()
+        } label: {
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(
+                            width: ReaderSearchMetrics.topControlHitSize,
+                            height: ReaderSearchMetrics.topControlHitSize
+                        )
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Text(ReaderSearchFeedbackCopy.returnToSummaryShort(language))
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 4)
+                            .frame(minWidth: 46, minHeight: ReaderSearchMetrics.topControlHitSize)
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(
+                                width: ReaderSearchMetrics.topControlHitSize,
+                                height: ReaderSearchMetrics.topControlHitSize
+                            )
+                    }
+                }
+            }
+            .foregroundStyle(summaryReadyTint)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(ReaderSearchFeedbackCopy.returnToSummaryLabel(language))
+        .help(ReaderSearchFeedbackCopy.returnToSummaryLabel(language))
+    }
+
+    private var summaryReadyTint: Color {
+        if isRetro { return RetroEditorialTokens.brick }
+        if increasedContrast { return Color(nsColor: .labelColor) }
+        return Color(nsColor: .controlAccentColor)
+    }
+
+    private var moreMenuButton: some View {
+        Menu {
+            Button(L10n.string("reader.quickSearch.openArchive", language: language)) {
+                summaryReady = false
+                auxiliary.open(.search)
+                archiveRequest &+= 1
+            }
+            Divider()
+            Button(L10n.string("reader.search.openSettings", language: language)) {
+                onConfigureAI()
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 12, weight: .medium))
+                .frame(
+                    width: ReaderSearchMetrics.topControlHitSize,
+                    height: ReaderSearchMetrics.topControlHitSize
+                )
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(
+            width: ReaderSearchMetrics.topControlHitSize,
+            height: ReaderSearchMetrics.topControlHitSize
+        )
+        .accessibilityLabel(L10n.string("reader.quickSearch.moreActions", language: language))
+        .help(L10n.string("reader.quickSearch.moreActions", language: language))
+    }
+
+    private var closeButton: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .semibold))
+                .frame(
+                    width: ReaderSearchMetrics.topControlHitSize,
+                    height: ReaderSearchMetrics.topControlHitSize
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(L10n.string("reader.auxiliary.close", language: language))
+        .help(L10n.string("reader.auxiliary.close", language: language))
+    }
+
+    private func returnToSummary() {
+        summaryReady = false
+        returnToSummaryRequest &+= 1
+    }
+
+    // MARK: - Historical header (overview, archive, AI layer, legacy)
+
+    private var legacyHeader: some View {
+        HStack(spacing: 8) {
+            Picker(
+                L10n.string("reader.auxiliary.label", language: language),
+                selection: Binding(
+                    get: { auxiliary.tab ?? .search },
+                    set: { auxiliary.open($0) }
+                )
+            ) {
+                Text(L10n.string("reader.auxiliary.search", language: language))
+                    .tag(ReaderAuxiliaryTab.search)
+                Text(L10n.string("reader.auxiliary.overview", language: language))
+                    .tag(ReaderAuxiliaryTab.overview)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 150)
+
+            Spacer(minLength: 0)
+
+            moreMenuButton
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 24, height: 24)
+                    .frame(
+                        width: ReaderSearchMetrics.topControlHitSize,
+                        height: ReaderSearchMetrics.topControlHitSize
+                    )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(L10n.string("reader.auxiliary.close", language: language))
             .help(L10n.string("reader.auxiliary.close", language: language))
         }
-        .padding(.horizontal, 12)
-        .frame(height: Self.headerHeight)
+        .padding(.horizontal, 14)
+        .frame(height: Self.legacyHeaderHeight)
     }
 
-    @ViewBuilder
-    private var statusDot: some View {
-        if let status = otherTabStatus {
-            Circle()
-                .fill(status.color)
-                .frame(width: 6, height: 6)
-                .help(status.help)
-                .accessibilityLabel(status.help)
-        }
-    }
-
-    private var otherTabStatus: (color: Color, help: String)? {
-        switch auxiliary.tab {
-        case .search:
-            if auxiliary.isPreparingOverview || auxiliary.phase == .generating {
-                return (.accentColor, english ? "The overview is being prepared" : "概览正在准备")
-            }
-            if case .failed = auxiliary.phase {
-                return (.orange, english ? "The overview failed" : "概览生成失败")
-            }
-            if case .unavailable = auxiliary.phase {
-                return (.orange, english ? "No readable page text" : "没有可读页面正文")
-            }
-        case .overview:
-            if searchModel.state.isBusy || quickSearchModel.isSearching || quickSearchModel.webStartPending {
-                return (.accentColor, english ? "Search is running" : "搜索正在进行")
-            }
-            if case .failed = searchModel.state {
-                return (.orange, english ? "Search failed" : "搜索失败")
-            }
-            if quickSearchModel.webState == .failed {
-                return (.orange, english ? "Search failed" : "搜索失败")
-            }
-        case nil:
-            return nil
-        }
-        return nil
-    }
-
-    private func searchPane(availableHeight: CGFloat) -> some View {
+    private func searchPane(availableHeight: CGFloat, customChrome: Bool) -> some View {
         QuickSearchContent(
             model: quickSearchModel,
             aiModel: searchModel,
@@ -161,6 +397,8 @@ struct ReaderAuxiliaryRail: View {
             language: language,
             surface: $auxiliary.searchSurface,
             selectedArchiveEntry: $auxiliary.archiveReplay,
+            autoSearch: autoSearchModel,
+            isPrivateContext: pageContext.isPrivate,
             isActive: isActiveTab && auxiliary.tab == .search,
             fillsAvailableHeight: true,
             availableHeight: availableHeight,
@@ -168,10 +406,18 @@ struct ReaderAuxiliaryRail: View {
             onOpenSource: onOpenSource,
             onConfigureAI: onConfigureAI,
             onOpenWorkspaceResult: onOpenWorkspaceResult,
-            onCloseSurface: onClose
+            onCloseSurface: onClose,
+            archiveRequest: archiveRequest,
+            onSummaryReadyChange: { ready in
+                if summaryReady != ready { summaryReady = ready }
+            },
+            returnToSummaryRequest: returnToSummaryRequest,
+            onSearchPageChange: { plain in
+                if isPlainSearchPage != plain { isPlainSearchPage = plain }
+            }
         )
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, customChrome ? 0 : 14)
+        .padding(.vertical, customChrome ? 0 : 12)
     }
 
     private var overviewPane: some View {
@@ -257,5 +503,27 @@ struct ReaderAuxiliaryRail: View {
         .opacity(0)
         .accessibilityHidden(true)
         .disabled(!isActiveTab || auxiliary.tab == .search)
+    }
+}
+
+/// Top-rounded shape for the single material layer: the top corners follow
+/// the rail's 20pt continuous radius (0 on paper), while the lower edge stays
+/// flush with the reading surface below.
+private struct ReaderSearchTopShape: Shape {
+    let cornerRadius: CGFloat
+    let isRetro: Bool
+
+    func path(in rect: CGRect) -> Path {
+        if isRetro {
+            return Rectangle().path(in: rect)
+        }
+        let radius = max(0, min(cornerRadius, min(rect.width, rect.height) / 2))
+        return UnevenRoundedRectangle(
+            topLeadingRadius: radius,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: radius,
+            style: .continuous
+        ).path(in: rect)
     }
 }

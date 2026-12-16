@@ -1,5 +1,370 @@
 import Foundation
 
+/// Adapter over the persistent research cache. The default wraps
+/// `ResearchCacheStore`; tests can inject counting or preloaded closures.
+struct SearchPersistentCache: Sendable {
+    let epoch: @Sendable () async -> Int
+    let load: @Sendable (
+        _ kind: ResearchCacheKind,
+        _ key: String,
+        _ now: Date,
+        _ maxAge: TimeInterval?
+    ) async -> Data?
+    let save: @Sendable (
+        _ payload: Data,
+        _ kind: ResearchCacheKind,
+        _ key: String,
+        _ now: Date,
+        _ epoch: Int?
+    ) async -> Void
+
+    init(store: ResearchCacheStore) {
+        self.init(
+            epoch: { await store.writeEpoch() },
+            load: { kind, key, now, maxAge in
+                await store.load(kind: kind, key: key, now: now, maxAge: maxAge)
+            },
+            save: { payload, kind, key, now, epoch in
+                await store.store(
+                    payload,
+                    kind: kind,
+                    key: key,
+                    now: now,
+                    epoch: epoch
+                )
+            }
+        )
+    }
+
+    init(
+        epoch: @escaping @Sendable () async -> Int,
+        load: @escaping @Sendable (
+            _ kind: ResearchCacheKind,
+            _ key: String,
+            _ now: Date,
+            _ maxAge: TimeInterval?
+        ) async -> Data?,
+        save: @escaping @Sendable (
+            _ payload: Data,
+            _ kind: ResearchCacheKind,
+            _ key: String,
+            _ now: Date,
+            _ epoch: Int?
+        ) async -> Void
+    ) {
+        self.epoch = epoch
+        self.load = load
+        self.save = save
+    }
+}
+
+/// Cache policy for one search call. `.shared` is the historical persistent
+/// cache path and remains the default for every existing caller.
+///
+/// `.runOnly` ignores persistent cache reads/writes and uses only the
+/// in-memory store owned by the supplied `SearchRunScope`. That scope is also
+/// the pre-dispatch authorization/ticket barrier and is bound to one session
+/// (or one tab's run): two scopes never share or coalesce results.
+enum SearchCachePolicy: Sendable {
+    case shared
+    case runOnly(SearchRunScope)
+}
+
+enum SearchRunDispatchOutcome: Sendable {
+    case ready(SearchDispatchPermit)
+    case unauthorized
+    case budgetExhausted
+}
+
+/// Typed denial raised at the real transport commit boundary when no request
+/// was sent; the router converts it into the same failure reasons as the
+/// historical pre-dispatch quota path.
+enum SearchRunDispatchError: Error, Equatable, Sendable {
+    case budgetExhausted
+    case automaticDailyCap
+    case quotaExhausted
+}
+
+private enum SearchDispatchCommit: Sendable {
+    case ticket(SearchAttemptTicket)
+    case quota(
+        quota: SearchQuotaStore,
+        provider: SearchProviderID,
+        keyed: Bool,
+        trafficClass: SearchTrafficClass,
+        automaticDailyLimit: Int?,
+        ticket: SearchAttemptTicket
+    )
+}
+
+/// One-shot proof that a single provider/HTTP dispatch was authorized. The
+/// transport validates it again immediately before sending; quota and ticket
+/// commitment happen inside that single transport send, never before it. A
+/// second send with the same permit is rejected.
+final class SearchDispatchPermit: @unchecked Sendable {
+    private let scope: SearchRunScope
+    let generation: UInt64
+    private let commit: SearchDispatchCommit?
+    private let lock = NSLock()
+    private var usedForTransport = false
+
+    fileprivate init(
+        scope: SearchRunScope,
+        generation: UInt64,
+        commit: SearchDispatchCommit?
+    ) {
+        self.scope = scope
+        self.generation = generation
+        self.commit = commit
+    }
+
+    private func claimTransportUse() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !usedForTransport else { return false }
+        usedForTransport = true
+        return true
+    }
+
+    /// Actual-send barrier used by search providers and the strict page
+    /// fetcher. It re-reads authorization, checks cancellation/liveness and
+    /// commits quota + ticket synchronously at the transport boundary before
+    /// allowing the request to run.
+    func validateBeforeTransport() async throws {
+        guard claimTransportUse() else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard await scope.verifyAuthorization(),
+              scope.isActive(generation: generation) else {
+            throw CancellationError()
+        }
+        guard let commit else { return }
+        let generation = self.generation
+        let scope = self.scope
+        switch commit {
+        case .ticket(let ticket):
+            switch scope.consumeTicketAtTransport(ticket: ticket, generation: generation) {
+            case .granted:
+                return
+            case .unauthorized, .cancelled:
+                throw CancellationError()
+            case .budgetExhausted:
+                throw SearchRunDispatchError.budgetExhausted
+            }
+        case .quota(
+            let quota,
+            let provider,
+            let keyed,
+            let trafficClass,
+            let automaticDailyLimit,
+            let ticket
+        ):
+            let result = await quota.commitTransportDispatch(
+                for: provider,
+                keyed: keyed,
+                trafficClass: trafficClass,
+                automaticDailyLimit: automaticDailyLimit,
+                gate: {
+                    scope.consumeTicketAtTransport(ticket: ticket, generation: generation)
+                },
+                rollback: {
+                    ticket.refund()
+                }
+            )
+            switch result {
+            case .committed:
+                return
+            case .automaticDailyCap:
+                throw SearchRunDispatchError.automaticDailyCap
+            case .quotaExhausted:
+                throw SearchRunDispatchError.quotaExhausted
+            case .unauthorized, .cancelled:
+                throw CancellationError()
+            case .budgetExhausted:
+                throw SearchRunDispatchError.budgetExhausted
+            }
+        }
+    }
+}
+
+/// Holds the current dispatch permit while a provider's transport is entered.
+/// Manual/shared callers leave this nil and keep their historical path.
+enum SearchDispatchContext {
+    @TaskLocal static var permit: SearchDispatchPermit?
+}
+
+/// Per-session, in-memory isolation boundary for the Reader Auto Search path.
+///
+/// It stores only this run's search snapshots and fetched/inline pages, checks
+/// authorization before reuse and before every real dispatch, and clears its
+/// memory immediately on revocation/private/offline/session teardown. Global
+/// quota, ledger cooldowns, fees and the shared router remain untouched.
+final class SearchRunScope: @unchecked Sendable {
+    let requiredEpoch: Int
+    private let authorize: @Sendable () async -> ReaderAutoSearchAuthorization
+    private let lock = NSLock()
+    private var invalidated = false
+    private var runGeneration: UInt64 = 1
+    private var searchResults: [String: Data] = [:]
+    private var pages: [String: ResearchDocument] = [:]
+
+    init(
+        requiredEpoch: Int,
+        authorize: @escaping @Sendable () async -> ReaderAutoSearchAuthorization
+    ) {
+        self.requiredEpoch = requiredEpoch
+        self.authorize = authorize
+    }
+
+    convenience init(
+        authorization: ReaderAutoSearchAuthorization,
+        authorize: @escaping @Sendable () async -> ReaderAutoSearchAuthorization
+    ) {
+        self.init(requiredEpoch: authorization.epoch, authorize: authorize)
+        if !authorization.isGranted { invalidate() }
+    }
+
+    var isInvalidated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return invalidated
+    }
+
+    var generation: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return runGeneration
+    }
+
+    /// Immediate synchronous teardown for revocation, private reading, offline
+    /// transition or session/destroy callbacks. Late responses/writes compare
+    /// their captured generation under the same lock and are rejected.
+    func invalidate() {
+        lock.lock()
+        if !invalidated {
+            invalidated = true
+            runGeneration &+= 1
+        }
+        searchResults.removeAll(keepingCapacity: false)
+        pages.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    @discardableResult
+    func verifyAuthorization() async -> Bool {
+        if isInvalidated { return false }
+        let current = await authorize()
+        guard current.isGranted, current.epoch == requiredEpoch else {
+            invalidate()
+            return false
+        }
+        return !isInvalidated
+    }
+
+    func isActive(generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !invalidated && runGeneration == generation
+    }
+
+    /// Re-check authorization and prepare a one-shot permit. No ticket or quota
+    /// is charged here: commitment happens in `validateBeforeTransport()` at
+    /// the real transport boundary. Passing nil is for page reads only.
+    func prepareDispatch(
+        ticket: SearchAttemptTicket?,
+        quota: SearchQuotaStore? = nil,
+        provider: SearchProviderID? = nil,
+        keyed: Bool = false,
+        trafficClass: SearchTrafficClass = .manual,
+        automaticDailyLimit: Int? = nil
+    ) async -> SearchRunDispatchOutcome {
+        guard await verifyAuthorization() else { return .unauthorized }
+        if let ticket, ticket.remaining <= 0 { return .budgetExhausted }
+        let commit: SearchDispatchCommit?
+        if let ticket, let quota, let provider {
+            commit = .quota(
+                quota: quota,
+                provider: provider,
+                keyed: keyed,
+                trafficClass: trafficClass,
+                automaticDailyLimit: automaticDailyLimit,
+                ticket: ticket
+            )
+        } else if let ticket {
+            commit = .ticket(ticket)
+        } else {
+            commit = nil
+        }
+        return makeReadyPermit(commit)
+    }
+
+    private func makeReadyPermit(_ commit: SearchDispatchCommit?) -> SearchRunDispatchOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return .unauthorized }
+        return .ready(
+            SearchDispatchPermit(
+                scope: self,
+                generation: runGeneration,
+                commit: commit
+            )
+        )
+    }
+
+    /// Short synchronous gate called inside `SearchQuotaStore`'s actor critical
+    /// section (or directly for ticket-only permits). It checks scope
+    /// liveness, cancellation and ticket capacity together without holding the
+    /// lock across any await.
+    func consumeTicketAtTransport(
+        ticket: SearchAttemptTicket,
+        generation: UInt64
+    ) -> SearchRunGateDecision {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated, runGeneration == generation else { return .unauthorized }
+        if Task.isCancelled { return .cancelled }
+        return ticket.consume() ? .granted : .budgetExhausted
+    }
+
+    // MARK: - Run-only memory
+
+    func cachedSearchResult(for key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return nil }
+        return searchResults[key]
+    }
+
+    @discardableResult
+    func storeSearchResult(_ data: Data, for key: String, generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated, runGeneration == generation else { return false }
+        searchResults[key] = data
+        return true
+    }
+
+    func cachedDocument(canonicalURL: String) -> ResearchDocument? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return nil }
+        return pages[canonicalURL]
+    }
+
+    @discardableResult
+    func storeDocument(
+        _ document: ResearchDocument,
+        canonicalURL: String,
+        generation: UInt64
+    ) -> Bool {
+        guard !canonicalURL.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated, runGeneration == generation else { return false }
+        pages[canonicalURL] = document
+        return true
+    }
+}
+
 /// Fixed-order search with quota/limit failover. The router owns only routing
 /// state (cooldowns, rejected keys) and the disposable result cache. HTTP
 /// budget accounting is delegated to a `SearchAttemptTicket` supplied by the
@@ -13,7 +378,7 @@ actor SearchRouter {
     }
 
     private let providers: [any SearchProvider]
-    private let cache: ResearchCacheStore
+    private let persistentCache: SearchPersistentCache
     private let now: @Sendable () -> Date
     /// Optional shared ledger. When present, a quota block survives a relaunch;
     /// without it the router stays in-memory only, which keeps tests hermetic.
@@ -34,14 +399,8 @@ actor SearchRouter {
         return calendar
     }
 
-    init(
-        providers: [any SearchProvider]? = nil,
-        cache: ResearchCacheStore = ResearchCacheStore(),
-        now: @escaping @Sendable () -> Date = { Date() },
-        ledger: ResearchLedger? = nil,
-        quota: SearchQuotaStore? = nil
-    ) {
-        self.providers = providers ?? [
+    private static var defaultProviders: [any SearchProvider] {
+        [
             TavilySearchProvider(),
             FirecrawlSearchProvider(),
             TinyFishSearchProvider(),
@@ -50,7 +409,31 @@ actor SearchRouter {
             BraveSearchProvider(),
             ParallelMCPSearchProvider(),
         ]
-        self.cache = cache
+    }
+
+    init(
+        providers: [any SearchProvider]? = nil,
+        cache: ResearchCacheStore = ResearchCacheStore(),
+        now: @escaping @Sendable () -> Date = { Date() },
+        ledger: ResearchLedger? = nil,
+        quota: SearchQuotaStore? = nil
+    ) {
+        self.providers = providers ?? Self.defaultProviders
+        self.persistentCache = SearchPersistentCache(store: cache)
+        self.now = now
+        self.ledger = ledger
+        self.quota = quota
+    }
+
+    init(
+        providers: [any SearchProvider]? = nil,
+        persistentCache: SearchPersistentCache,
+        now: @escaping @Sendable () -> Date = { Date() },
+        ledger: ResearchLedger? = nil,
+        quota: SearchQuotaStore? = nil
+    ) {
+        self.providers = providers ?? Self.defaultProviders
+        self.persistentCache = persistentCache
         self.now = now
         self.ledger = ledger
         self.quota = quota
@@ -63,20 +446,42 @@ actor SearchRouter {
         maxProviderAttempts: Int = 3,
         useCache: Bool = true,
         maxAge: TimeInterval? = nil,
-        ticket: SearchAttemptTicket? = nil
+        ticket: SearchAttemptTicket? = nil,
+        cachePolicy: SearchCachePolicy = .shared
     ) async throws -> SearchBatch {
         let current = now()
         let cacheKey = Self.cacheKey(for: query, configuration: configuration)
         let attempts = ticket ?? SearchAttemptTicket(limit: maxAttempts)
-        let cacheEpoch = await cache.writeEpoch()
+        let runScope: SearchRunScope?
+        let cacheEpoch: Int?
 
-        if useCache,
-           let data = await cache.load(
-               kind: .search,
-               key: cacheKey,
-               now: current,
-               maxAge: maxAge
-           ),
+        switch cachePolicy {
+        case .shared:
+            runScope = nil
+            cacheEpoch = await persistentCache.epoch()
+        case .runOnly(let scope):
+            runScope = scope
+            cacheEpoch = nil
+            guard await scope.verifyAuthorization() else { throw CancellationError() }
+            if let data = scope.cachedSearchResult(for: cacheKey),
+               let cached = try? JSONDecoder().decode(CachedSearchResult.self, from: data) {
+                guard await scope.verifyAuthorization(),
+                      !scope.isInvalidated else {
+                    throw CancellationError()
+                }
+                return SearchBatch(
+                    hits: Array(cached.hits.prefix(query.maxResults)),
+                    providers: cached.providers,
+                    attempts: 0,
+                    failovers: 0,
+                    fetchedAt: cached.fetchedAt
+                )
+            }
+        }
+
+        if case .shared = cachePolicy,
+           useCache,
+           let data = await persistentCache.load(.search, cacheKey, current, maxAge),
            let cached = try? JSONDecoder().decode(CachedSearchResult.self, from: data) {
             return SearchBatch(
                 hits: Array(cached.hits.prefix(query.maxResults)),
@@ -86,6 +491,7 @@ actor SearchRouter {
                 fetchedAt: cached.fetchedAt
             )
         }
+        let runGeneration = runScope?.generation
 
         let ordered = SearchProviderID.failoverOrder.compactMap { id in
             providers.first { $0.id == id }
@@ -170,57 +576,96 @@ actor SearchRouter {
             var countedProvider = false
             while true {
                 try Task.checkCancellation()
+                if let runScope {
+                    guard await runScope.verifyAuthorization() else {
+                        throw CancellationError()
+                    }
+                }
                 guard attempts.remaining > 0 else {
                     failures.append(
                         SearchProviderFailure(provider: nil, reason: .budgetExhausted)
                     )
                     throw SearchUnavailableError(failures: failures)
                 }
-                if attempts.trafficClass.countsTowardAutomaticSearchCap,
-                   let quota,
-                   let dailyLimit = attempts.automaticDailyLimit,
-                   await quota.automaticSearchLimitReached(limit: dailyLimit) {
-                    failures.append(
-                        SearchProviderFailure(provider: nil, reason: .automaticDailyCap)
-                    )
-                    throw SearchUnavailableError(failures: failures)
-                }
-                if let quota {
-                    let allowed = await quota.consume(
-                        for: provider.id,
-                        keyed: keyed,
-                        trafficClass: attempts.trafficClass,
-                        automaticDailyLimit: attempts.automaticDailyLimit
-                    )
-                    if !allowed {
-                        if attempts.trafficClass.countsTowardAutomaticSearchCap,
-                           let dailyLimit = attempts.automaticDailyLimit,
-                           await quota.automaticSearchLimitReached(limit: dailyLimit) {
+                if runScope == nil {
+                    if attempts.trafficClass.countsTowardAutomaticSearchCap,
+                       let quota,
+                       let dailyLimit = attempts.automaticDailyLimit,
+                       await quota.automaticSearchLimitReached(limit: dailyLimit) {
+                        failures.append(
+                            SearchProviderFailure(provider: nil, reason: .automaticDailyCap)
+                        )
+                        throw SearchUnavailableError(failures: failures)
+                    }
+                    if let quota {
+                        let allowed = await quota.consume(
+                            for: provider.id,
+                            keyed: keyed,
+                            trafficClass: attempts.trafficClass,
+                            automaticDailyLimit: attempts.automaticDailyLimit
+                        )
+                        if !allowed {
+                            if attempts.trafficClass.countsTowardAutomaticSearchCap,
+                               let dailyLimit = attempts.automaticDailyLimit,
+                               await quota.automaticSearchLimitReached(limit: dailyLimit) {
+                                failures.append(
+                                    SearchProviderFailure(provider: nil, reason: .automaticDailyCap)
+                                )
+                                throw SearchUnavailableError(failures: failures)
+                            }
+                            record(.quotaExhausted, for: provider.id)
                             failures.append(
-                                SearchProviderFailure(provider: nil, reason: .automaticDailyCap)
+                                SearchProviderFailure(provider: provider.id, reason: .quotaExhausted)
+                            )
+                            break
+                        }
+                    }
+                }
+                do {
+                    let hits: [SearchHit]
+                    if let runScope {
+                        switch await runScope.prepareDispatch(
+                            ticket: attempts,
+                            quota: quota,
+                            provider: provider.id,
+                            keyed: keyed,
+                            trafficClass: attempts.trafficClass,
+                            automaticDailyLimit: attempts.automaticDailyLimit
+                        ) {
+                        case .unauthorized:
+                            throw CancellationError()
+                        case .budgetExhausted:
+                            failures.append(
+                                SearchProviderFailure(provider: nil, reason: .budgetExhausted)
+                            )
+                            throw SearchUnavailableError(failures: failures)
+                        case .ready(let permit):
+                            if !countedProvider {
+                                providerDispatches += 1
+                                countedProvider = true
+                            }
+                            hits = try await SearchDispatchContext.$permit.withValue(permit) {
+                                try await provider.search(query, key: key)
+                            }
+                        }
+                    } else {
+                        guard attempts.consume() else {
+                            failures.append(
+                                SearchProviderFailure(provider: nil, reason: .budgetExhausted)
                             )
                             throw SearchUnavailableError(failures: failures)
                         }
-                        record(.quotaExhausted, for: provider.id)
-                        failures.append(
-                            SearchProviderFailure(provider: provider.id, reason: .quotaExhausted)
-                        )
-                        break
+                        if !countedProvider {
+                            providerDispatches += 1
+                            countedProvider = true
+                        }
+                        hits = try await provider.search(query, key: key)
                     }
-                }
-                guard attempts.consume() else {
-                    failures.append(
-                        SearchProviderFailure(provider: nil, reason: .budgetExhausted)
-                    )
-                    throw SearchUnavailableError(failures: failures)
-                }
-                if !countedProvider {
-                    providerDispatches += 1
-                    countedProvider = true
-                }
-
-                do {
-                    let hits = try await provider.search(query, key: key)
+                    if let runScope {
+                        guard await runScope.verifyAuthorization() else {
+                            throw CancellationError()
+                        }
+                    }
                     consecutiveQuotaFailures[provider.id] = nil
                     cooldownUntil[provider.id] = nil
                     record(.succeeded, for: provider.id)
@@ -245,15 +690,62 @@ actor SearchRouter {
                         fetchedAt: current,
                         failures: failures
                     )
-                    await store(batch, cacheKey: cacheKey, epoch: cacheEpoch)
+                    if let runScope {
+                        guard let runGeneration else { throw CancellationError() }
+                        let payload = CachedSearchResult(
+                            hits: batch.hits,
+                            providers: batch.providers,
+                            fetchedAt: batch.fetchedAt
+                        )
+                        guard let data = try? JSONEncoder().encode(payload),
+                              runScope.storeSearchResult(
+                                  data,
+                                  for: cacheKey,
+                                  generation: runGeneration
+                              ) else {
+                            throw CancellationError()
+                        }
+                    } else {
+                        await store(batch, cacheKey: cacheKey, epoch: cacheEpoch ?? 0)
+                    }
                     return batch
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let error as SearchRunDispatchError {
+                    switch error {
+                    case .budgetExhausted:
+                        failures.append(
+                            SearchProviderFailure(provider: nil, reason: .budgetExhausted)
+                        )
+                        throw SearchUnavailableError(failures: failures)
+                    case .automaticDailyCap:
+                        failures.append(
+                            SearchProviderFailure(provider: nil, reason: .automaticDailyCap)
+                        )
+                        throw SearchUnavailableError(failures: failures)
+                    case .quotaExhausted:
+                        if countedProvider {
+                            providerDispatches = max(0, providerDispatches - 1)
+                            countedProvider = false
+                        }
+                        record(.quotaExhausted, for: provider.id)
+                        failures.append(
+                            SearchProviderFailure(provider: provider.id, reason: .quotaExhausted)
+                        )
+                        break
+                    }
+                } catch let error as SearchUnavailableError {
+                    throw error
                 } catch {
                     // A provider maps URLSession cancellation to a transport
                     // error; do not fail over to the next provider after a
                     // user cancel.
                     if Task.isCancelled { throw CancellationError() }
+                    if let runScope {
+                        guard await runScope.verifyAuthorization() else {
+                            throw CancellationError()
+                        }
+                    }
                     let mapped = SearchHTTPMapping.map(error)
 
                     if mapped == .unauthorized {
@@ -487,12 +979,12 @@ actor SearchRouter {
             fetchedAt: batch.fetchedAt
         )
         guard let data = try? JSONEncoder().encode(payload) else { return }
-        await cache.store(
+        await persistentCache.save(
             data,
-            kind: .search,
-            key: cacheKey,
-            now: batch.fetchedAt,
-            epoch: epoch
+            .search,
+            cacheKey,
+            batch.fetchedAt,
+            epoch
         )
     }
 
