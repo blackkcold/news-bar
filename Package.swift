@@ -2,9 +2,9 @@
 import Foundation
 import PackageDescription
 
-// AI Core wiring (v3.14.0).
+// AI Core wiring (v3.15.0).
 //
-// Default: depend on the published AI Core v1.2.0 SwiftPM product and compile
+// Default: depend on the published AI Core v1.3.0 SwiftPM product and compile
 // the integrated H2 adapter (`NEWSBAR_AI_CORE`).
 // Local development: an explicit non-empty NEWSBAR_AI_CORE_PATH selects a
 // validated local checkout instead of the remote package, still compiling the
@@ -23,7 +23,7 @@ case "1":
 default:
     fatalError(
         "NEWSBAR_AI_CORE_LEGACY must be 0 or 1 (got '\(rawLegacy ?? "")'). "
-            + "Unset it for the published AI Core v1.2.0 dependency or set 1 for built-in mode."
+            + "Unset it for the published AI Core v1.3.0 dependency or set 1 for built-in mode."
     )
 }
 let rawAICorePath = environment["NEWSBAR_AI_CORE_PATH"]?
@@ -49,7 +49,7 @@ if let rawAICorePath, !rawAICorePath.isEmpty {
         fatalError(
             "NEWSBAR_AI_CORE_PATH is set to '\(rawAICorePath)' (resolved to '\(resolved)') "
                 + "but no Package.swift exists there. Point it at the local ai-core checkout "
-                + "or unset it for the published v1.2.0 dependency."
+                + "or unset it for the published v1.3.0 dependency."
         )
     }
     localAICorePath = resolved
@@ -63,7 +63,7 @@ if legacyMode {
     aiCoreDependencies = [.package(name: "ai-core", path: localAICorePath)]
 } else {
     aiCoreDependencies = [
-        .package(url: "https://github.com/blackkcold/ai-core.git", exact: "1.2.0"),
+        .package(url: "https://github.com/blackkcold/ai-core.git", exact: "1.3.0"),
     ]
 }
 let aiCoreProduct: [Target.Dependency] = legacyMode

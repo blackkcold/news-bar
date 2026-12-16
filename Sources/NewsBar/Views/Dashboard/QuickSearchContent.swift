@@ -715,7 +715,12 @@ struct QuickSearchContent: View {
     }
 
     private func insightCard(delivery: ReaderSearchInsightCard.Delivery) -> some View {
-        ReaderSearchInsightCard(
+        let missingExtension: String? = {
+            guard case .complete = delivery,
+                  autoSearch.summary?.notes.contains(.missingExtension) == true else { return nil }
+            return L10n.string("reader.quickSearch.auto.summary.missingExtension", language: language)
+        }()
+        return ReaderSearchInsightCard(
             points: autoSearch.verifiedPoints,
             sources: insightSources(),
             language: language,
@@ -728,7 +733,8 @@ struct QuickSearchContent: View {
             },
             onOpenSource: onOpenSource,
             returnToSummaryRequest: returnToSummaryRequest,
-            delivery: delivery
+            delivery: delivery,
+            limitationText: missingExtension
         )
         .transition(.opacity)
         .animation(sectionMotion, value: insightExpanded)
@@ -1170,7 +1176,7 @@ struct QuickSearchContent: View {
         feedback: ReaderSearchFeedback
     ) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 feedbackSlot(rows: rows, input: input, feedback: feedback)
 
                 if !trimmedQuery.isEmpty {
@@ -1539,7 +1545,6 @@ struct QuickSearchContent: View {
                 projectedResearchRow(row: row, workspace: workspace)
             }
         }
-        .id(row.id)
         .onGeometryChange(for: ReaderSearchRowFrame.self) { proxy in
             let frame = proxy.frame(in: .named("reader.search.scroll"))
             return ReaderSearchRowFrame(minY: frame.minY, maxY: frame.maxY)

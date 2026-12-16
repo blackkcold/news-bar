@@ -29,6 +29,9 @@ struct ReaderAutoSearchReadStats: Sendable, Equatable {
     let successes: Int
     let remainingDispatches: Int
     let remainingSuccesses: Int
+    /// One bounded extra success slot is reserved for a model-requested
+    /// supplement read; the initial batch can never spend it.
+    let remainingSupplementSuccesses: Int
     let reachedDeadline: Bool
     let aborted: Bool
     let busy: Bool
@@ -127,6 +130,7 @@ actor ReaderAutoSearchReadLedger {
 
     private let limits: ReaderAutoSearchLimits
     private let deadline: Date
+    private var supplementDeadline: Date
     private let now: @Sendable () -> Date
     private let isAllowed: @Sendable () async -> Bool
     private let gate: ReaderAutoSearchRunGate?
@@ -158,9 +162,22 @@ actor ReaderAutoSearchReadLedger {
     ) {
         self.limits = limits.normalized
         self.deadline = deadline
+        self.supplementDeadline = deadline
         self.now = now
         self.isAllowed = isAllowed
         self.gate = gate
+    }
+
+    /// The summary stage owns a separate bounded window, so a model-requested
+    /// supplement read may continue after the search/read phase cutoff while
+    /// the initial batch deadline stays untouched.
+    func setSupplementDeadline(_ deadline: Date) {
+        supplementDeadline = max(supplementDeadline, deadline)
+    }
+
+    private var supplementSuccessCap: Int {
+        guard limits.targetReadPages > 0 else { return 0 }
+        return min(4, limits.targetReadPages + 1)
     }
 
     // MARK: - Initial batch
@@ -466,7 +483,7 @@ actor ReaderAutoSearchReadLedger {
             markInvalidated()
             return .denied(.stale)
         }
-        guard now() < deadline else {
+        guard now() < supplementDeadline else {
             reachedDeadline = true
             return .denied(.deadline)
         }
@@ -477,9 +494,9 @@ actor ReaderAutoSearchReadLedger {
         guard !attemptedKeys.contains(key) else {
             return .denied(.candidateUnavailable)
         }
-        guard successes < limits.targetReadPages,
+        guard successes < supplementSuccessCap,
               dispatched < limits.maxReadDispatches,
-              successes + inFlight < limits.targetReadPages else {
+              successes + inFlight < supplementSuccessCap else {
             return .denied(.readBudget)
         }
 
@@ -511,7 +528,7 @@ actor ReaderAutoSearchReadLedger {
         let outcome = await ReaderAutoSearchPageReader.readOne(
             hit,
             read: read,
-            deadline: deadline,
+            deadline: supplementDeadline,
             now: now
         )
         switch outcome {
@@ -574,7 +591,7 @@ actor ReaderAutoSearchReadLedger {
                 markInvalidated()
                 return .denied(.stale)
             }
-            guard now() < deadline else {
+            guard now() < supplementDeadline else {
                 inFlight = max(0, inFlight - 1)
                 reachedDeadline = true
                 statusByKey[key] = .failed(.timeout)
@@ -680,6 +697,7 @@ actor ReaderAutoSearchReadLedger {
             successes: successes,
             remainingDispatches: max(0, limits.maxReadDispatches - dispatched),
             remainingSuccesses: max(0, limits.targetReadPages - successes),
+            remainingSupplementSuccesses: max(0, supplementSuccessCap - successes),
             reachedDeadline: reachedDeadline,
             aborted: aborted,
             busy: activeOperation,

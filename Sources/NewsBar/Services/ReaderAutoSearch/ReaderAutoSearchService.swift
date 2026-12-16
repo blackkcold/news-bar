@@ -289,6 +289,13 @@ final class ReaderAutoSearchRunContext: @unchecked Sendable {
         await searchLedger.pendingQuerySlots()
     }
 
+    /// Opens the bounded summary-stage window for a model-requested supplement
+    /// search/read. The initial search/read phase deadline stays unchanged.
+    func extendSupplementDeadlines(to deadline: Date) async {
+        await searchLedger.setSupplementDeadline(deadline)
+        await readLedger.setSupplementDeadline(deadline)
+    }
+
     func snapshot() async -> ReaderAutoSearchRunSnapshot {
         let search = await searchLedger.stats()
         let read = await readLedger.stats()
@@ -401,7 +408,7 @@ final class ReaderAutoSearchRunContext: @unchecked Sendable {
         if searchStats.busy || readStats.busy {
             return ReaderAutoSearchSearchAndReadResult(search: .denied(.busy), read: nil)
         }
-        if readStats.remainingDispatches <= 0 || readStats.remainingSuccesses <= 0 {
+        if readStats.remainingDispatches <= 0 || readStats.remainingSupplementSuccesses <= 0 {
             return ReaderAutoSearchSearchAndReadResult(search: .denied(.readBudget), read: nil)
         }
         if searchStats.remainingQuerySlots <= 0 {
@@ -472,10 +479,15 @@ final class ReaderAutoSearchRunContext: @unchecked Sendable {
 ///    pre-read that overlaps the remaining search;
 /// 3. bounded page reads (3 successes, 5 dispatches, 2 concurrent), reusing
 ///    prefetched content and never fetching the same page twice;
-/// 4. one evidence-bound summary from exactly the pages read in this run.
+/// 4. one evidence-bound summary from exactly the pages read in this run,
+///    plus one bounded model-requested supplement search/read when the host
+///    offers a pre-planned follow-up slot and the summary still lacks a
+///    verifiable extension.
 ///
-/// One absolute 15-second deadline covers search, page fetching and model
-/// generation. The deadline race returns without waiting for an uncooperative
+/// Search and page fetching share a 15-second absolute deadline with a
+/// reserved summary slice; the AI Core harness summary stage then owns a
+/// separate bounded 15-second window for its explain/expand turns and optional
+/// supplemental tool round. The deadline race returns without waiting for an uncooperative
 /// downstream call, so the stream always closes on time. Anything already
 /// emitted stays valid and is never retracted; no late summary is emitted.
 /// Authorization is checked at every phase boundary and is independent of the
@@ -999,11 +1011,18 @@ struct ReaderAutoSearchService: Sendable {
             page: nil,
             language: dependencies.language
         )
-        let plan = EvidenceQueryPlan(
+        let basePlan = EvidenceQueryPlan(
             queries: planned.queries.map {
                 EvidenceQuery(text: $0.text, recency: intent.recency, role: $0.role)
             },
             recency: intent.recency
+        )
+        let plan = ReaderAutoSearchResearchPlanner.plan(
+            base: basePlan,
+            question: intent.query,
+            intent: intent,
+            language: dependencies.language,
+            maxQueries: limits.maxQueries
         )
 
         let runGate = ReaderAutoSearchRunGate()
@@ -1355,6 +1374,20 @@ struct ReaderAutoSearchService: Sendable {
             let summaryStartedAt = now()
             diagnostics.stage = .summary
             runContext.recordStage(.summary)
+            // The model/tool loop owns a bounded window from this point so a
+            // pre-planned expansion and one optional second-round search can
+            // finish without borrowing time that search/read already spent.
+            let summaryDeadline: Date
+            if limits.totalDeadline > 0 {
+                let window = min(15, max(6, limits.totalDeadline))
+                summaryDeadline = max(
+                    absoluteDeadline,
+                    summaryStartedAt.addingTimeInterval(window)
+                )
+            } else {
+                summaryDeadline = absoluteDeadline
+            }
+            await runContext.extendSupplementDeadlines(to: summaryDeadline)
             let harnessContext = ReaderSearchHarnessContext(
                 runID: runContext.runID,
                 authorizationEpoch: capturedEpoch,
@@ -1372,7 +1405,7 @@ struct ReaderAutoSearchService: Sendable {
                 thinking: dependencies.thinking,
                 limits: limits,
                 searchSettings: dependencies.searchSettings,
-                absoluteDeadline: absoluteDeadline,
+                absoluteDeadline: summaryDeadline,
                 phaseDeadline: phaseDeadline,
                 now: now,
                 existingUsage: ReaderSearchHarnessExistingUsage(
@@ -1386,7 +1419,7 @@ struct ReaderAutoSearchService: Sendable {
                 runContext: runContext,
                 visibleEvidenceOverride: nil,
                 dependencies: dependencies,
-                capabilities: .default
+                capabilities: .lightResearch
             )
             let outcome = await ReaderSearchHarnessAdapter.run(
                 context: harnessContext,
@@ -1410,7 +1443,7 @@ struct ReaderAutoSearchService: Sendable {
             var finalOutcome = outcome
             if h2Sink == nil,
                finalOutcome.summary != nil || finalOutcome.outcome == .noInsight,
-               now() >= absoluteDeadline {
+               now() >= summaryDeadline {
                 finalOutcome.summary = nil
                 finalOutcome.failure = ReaderAutoSearchSummaryFailure(
                     outcome: .timeout,

@@ -5,8 +5,10 @@ import Foundation
 struct EvidenceQuery: Equatable, Sendable {
     enum Role: String, Sendable, Equatable {
         case original
+        case expansion
         case clause
         case quotedEntity
+        case followup
         case pageTitle
 
         /// Added to a provider rank when ordering merged candidates. The
@@ -15,9 +17,9 @@ struct EvidenceQuery: Equatable, Sendable {
         var rankBonus: Int {
             switch self {
             case .original: return 0
-            case .clause: return 1
+            case .expansion, .clause: return 1
             case .quotedEntity: return 2
-            case .pageTitle: return 3
+            case .followup, .pageTitle: return 3
             }
         }
     }

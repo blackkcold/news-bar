@@ -475,7 +475,7 @@ final class ReaderAutoSearchSummaryRetryTests: XCTestCase {
         XCTAssertNil(retry.failure)
         XCTAssertEqual(retry.dispatches, 1)
         XCTAssertFalse(retry.authorizationLost)
-        XCTAssertEqual(searchCalls.current, 1, "retry must not search again")
+        XCTAssertEqual(searchCalls.current, 2, "initial expansion ran twice; retry must not search again")
         XCTAssertEqual(readCalls.current, 1, "retry must not fetch a page again")
     }
 

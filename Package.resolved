@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/blackkcold/ai-core.git",
       "state" : {
-        "revision" : "adabe57b43bf5a51ee5eeb1c8cdaef9bae700440",
-        "version" : "1.2.0"
+        "revision" : "ecbd76c5ba5630e4b2cbfe1630d2eccb0065d39d",
+        "version" : "1.3.0"
       }
     },
     {

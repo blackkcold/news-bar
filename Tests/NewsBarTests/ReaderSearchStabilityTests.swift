@@ -800,7 +800,7 @@ final class ReaderSearchStabilityTests: XCTestCase {
         XCTAssertEqual(session.verifiedPoints.first?.text, fixture.quote)
         XCTAssertEqual(session.candidates.count, 2)
         XCTAssertEqual(session.candidates.map(\.hit.title), [fixture.title1, fixture.title2])
-        XCTAssertEqual(searchCalls.current, 1)
+        XCTAssertEqual(searchCalls.current, 2)
         XCTAssertEqual(readCalls.current, 2)
         XCTAssertEqual(modelCalls.current, 1)
 

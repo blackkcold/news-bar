@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "修复侧窗搜索框图标与首字重叠、自动联网搜索来源超时/重试与 400/422 误重试、隔离模式额度拒绝与错误分类，并校准结果标题计数与设置跳转。",
-  "summary_en": "Fixes the reader search field icon/first-character overlap, automatic web search source timeout/retry and 400/422 retry handling, isolated-run quota refusals and failure classification, and aligns result header counts and settings routing.",
-  "validation": "Compile-only verification in this release tree: NewsBarTests target built offline (exit 0); tests were not run, and signing, packaging, appcast/delta generation, publication, device and live checks were not performed."
+  "summary": "AI 摘要升级为轻量深研：默认先解释再补充可核验的扩展信息，预规划扩展搜索并保留一次受限补搜；修复搜索后布局卡死与摘要静默消失。",
+  "summary_en": "Upgrades the AI summary to lightweight research with explanation plus verifiable extension, a preplanned expansion search and one bounded follow-up search; fixes a layout hang after search and silently hidden summary feedback.",
+  "validation": "Full swift test with published AI Core v1.3.0 dependency: 2791 tests passed, 6 skipped, 0 failures. Signed packaging, appcast/delta, PR checks and installed-app verification are executed separately in this release run; live model/search provider quality is not asserted by offline tests."
 }

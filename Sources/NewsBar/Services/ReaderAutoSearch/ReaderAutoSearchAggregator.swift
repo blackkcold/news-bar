@@ -392,6 +392,7 @@ actor ReaderAutoSearchSearchLedger {
     private let ticket: SearchAttemptTicket
     private let limits: ReaderAutoSearchLimits
     private let deadline: Date
+    private var supplementDeadline: Date
     private let now: @Sendable () -> Date
     private let isAllowed: @Sendable () async -> Bool
     private let gate: ReaderAutoSearchRunGate?
@@ -447,6 +448,7 @@ actor ReaderAutoSearchSearchLedger {
         self.ticket = ticket
         self.limits = limits.normalized
         self.deadline = deadline
+        self.supplementDeadline = deadline
         self.now = now
         self.isAllowed = isAllowed
         self.gate = gate
@@ -467,6 +469,13 @@ actor ReaderAutoSearchSearchLedger {
         }
         self.queue = planned
         self.nextSlotNumber = slot
+    }
+
+    /// The summary stage owns a separate bounded window, so a model-requested
+    /// supplement search may continue after the search phase deadline while
+    /// the initial aggregation deadline stays untouched.
+    func setSupplementDeadline(_ deadline: Date) {
+        supplementDeadline = max(supplementDeadline, deadline)
     }
 
     // MARK: - Initial aggregation
@@ -759,15 +768,19 @@ actor ReaderAutoSearchSearchLedger {
                 break
             }
 
-            // Decide whether the evidence still needs another query. Few
-            // candidates and one-source lists consume the next planned
-            // variant; a comparison can add a targeted missing-side query.
-            guard let gap = ReaderAutoSearchAggregator.gap(
+            // A follow-up slot is reserved for a model-requested second round
+            // and is never consumed by the initial loop. The planned expansion
+            // query runs once up front even when the first batch already looks
+            // sufficient, so the summary has material for explain + expand.
+            let nextRole = queue.first?.query.role
+            if nextRole == .followup { break }
+            let gap = ReaderAutoSearchAggregator.gap(
                 pool: pool,
                 intent: intent,
                 limits: limits,
                 now: now()
-            ) else { break }
+            )
+            if gap == nil, nextRole != .expansion { break }
 
             if queries.count >= limits.maxQueries { break }
             if case .comparisonMissingSide(let side) = gap,
@@ -827,7 +840,8 @@ actor ReaderAutoSearchSearchLedger {
             markInvalidated()
             return .denied(.stale)
         }
-        guard now() < deadline else {
+        let supplementDeadline = self.supplementDeadline
+        guard now() < supplementDeadline else {
             reachedDeadline = true
             return .denied(.deadline)
         }
@@ -858,13 +872,13 @@ actor ReaderAutoSearchSearchLedger {
         usedQueries.insert(key)
         queries.append(slot.query)
         let dispatchedAt = now()
-        let remaining = deadline.timeIntervalSince(dispatchedAt)
+        let remaining = supplementDeadline.timeIntervalSince(dispatchedAt)
         guard remaining > 0 else {
             reachedDeadline = true
             return .denied(.deadline)
         }
         let sourceTimeout = ReaderAutoSearchAggregator.perSourceTimeout(remaining: remaining)
-        let callDeadline = min(deadline, dispatchedAt.addingTimeInterval(sourceTimeout))
+        let callDeadline = min(supplementDeadline, dispatchedAt.addingTimeInterval(sourceTimeout))
         let before = ticket.used
         let configuration = SearchRouterConfiguration(
             enabled: [provider],
@@ -900,7 +914,7 @@ actor ReaderAutoSearchSearchLedger {
         case .deadline:
             let delta = max(0, ticket.used - before)
             dispatchCount += delta
-            if Task.isCancelled || now() >= deadline {
+            if Task.isCancelled || now() >= supplementDeadline {
                 reachedDeadline = true
                 return .denied(.deadline)
             }
@@ -938,7 +952,7 @@ actor ReaderAutoSearchSearchLedger {
                 markInvalidated()
                 return .denied(.stale)
             }
-            guard now() < deadline else {
+            guard now() < supplementDeadline else {
                 reachedDeadline = true
                 return .denied(.deadline)
             }

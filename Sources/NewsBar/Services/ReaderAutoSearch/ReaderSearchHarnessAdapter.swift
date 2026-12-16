@@ -42,6 +42,9 @@ struct ReaderSearchHarnessCapabilities: Sendable, Equatable {
     }
 
     static let `default` = ReaderSearchHarnessCapabilities()
+    /// Lightweight research mode: preplanned expansion plus one bounded online
+    /// search/read tool turn when the model still lacks a verifiable extension.
+    static let lightResearch = ReaderSearchHarnessCapabilities(allowsOnlineTools: true)
 }
 
 struct ReaderSearchHarnessExistingUsage: Sendable, Equatable {
@@ -679,6 +682,10 @@ private enum ReaderSearchHarnessImplementation {
             )
         }
         let capabilities = context.capabilities
+        let onlineReserve = (capabilities.jsonBatch
+            && maxLimit >= 2
+            && capabilities.allowsOnlineTools
+            && context.runContext != nil) ? Self.onlineSupplementCharacterReserve : 0
         let potential: ReaderSearchHarnessWindow
         do {
             potential = try buildWindow(
@@ -686,7 +693,8 @@ private enum ReaderSearchHarnessImplementation {
                 intent: context.intent,
                 question: context.question,
                 offerTools: true,
-                visibleOverride: nil
+                visibleOverride: nil,
+                supplementReserveCharacters: onlineReserve
             )
         } catch {
             return failureOutcome(
@@ -710,7 +718,8 @@ private enum ReaderSearchHarnessImplementation {
 
         let wantsTools = capabilities.jsonBatch
             && maxLimit >= 2
-            && potential.hasGap
+            && (potential.hasGap
+                || (capabilities.allowsOnlineTools && context.runContext != nil))
         let canRequestTools = wantsTools && context.dependencies.summaryRuntime != nil
         let templateWindow: ReaderSearchHarnessWindow
         if canRequestTools {
@@ -809,7 +818,8 @@ private enum ReaderSearchHarnessImplementation {
                 intent: context.intent,
                 question: context.question,
                 offerTools: actualTools,
-                visibleOverride: nil
+                visibleOverride: nil,
+                supplementReserveCharacters: actualTools ? onlineReserve : 0
             )) ?? templateWindow
         }
 
@@ -1076,19 +1086,28 @@ private enum ReaderSearchHarnessImplementation {
         return false
     }
 
+    /// One bounded page of headroom kept visible for a model-requested
+    /// supplement read, so the initial window never fills the whole visible
+    /// character budget before a tool can add a new source.
+    private static let onlineSupplementCharacterReserve = 1_500
+
     fileprivate static func buildWindow(
         sources: [AISearchSource],
         intent: ReaderAutoSearchIntent,
         question: String,
         offerTools: Bool,
-        visibleOverride: [Int: String]?
+        visibleOverride: [Int: String]?,
+        supplementReserveCharacters: Int = 0
     ) throws -> ReaderSearchHarnessWindow {
         if let visibleOverride {
             return try buildRetryWindow(sources: sources, visibleOverride: visibleOverride)
         }
         let ordered = sources.sorted { $0.index < $1.index }
         let perPageLimit = ReaderAutoSearchSummaryBuilder.maxSourceCharacters
-        let totalLimit = ReaderAutoSearchSummaryBuilder.maxTotalCharacters
+        let totalLimit = max(
+            1,
+            ReaderAutoSearchSummaryBuilder.maxTotalCharacters - max(0, supplementReserveCharacters)
+        )
         let gapQuestion = isGapQuestion(intent: intent, question: question)
 
         // Collect complete sentences without adding any text outside the
@@ -1526,7 +1545,9 @@ private enum ReaderSearchHarnessImplementation {
             maxSearches: limits.maxSearchDispatches,
             maxCandidates: limits.maxCandidates,
             maxReadDispatches: limits.maxReadDispatches,
-            maxSuccessfulPages: limits.targetReadPages,
+            // Keep one bounded page of headroom for a model-requested
+            // follow-up read after the initial pages have been adopted.
+            maxSuccessfulPages: min(4, max(0, limits.targetReadPages) + 1),
             maxConcurrentReads: limits.readConcurrency,
             maxModelDispatches: maxModelDispatches,
             dailySearchLimit: context.searchSettings.automaticDailyLimit,
@@ -1708,11 +1729,11 @@ private enum ReaderSearchHarnessImplementation {
         let list = operations.joined(separator: ", ")
         if language == .en {
             return """
-            Optional evidence tools. Allowed operation/ref pairs: \(list). At most one batch, up to \(maxOperations) operations, UTF-8 <= \(maxBytes) bytes. Reply with only this strict JSON shape to call tools: {"kind":"tools","ops":[{"id":"x1","op":"quote","ref":"S1.2"}]}. Use only the listed pairs; never provide URLs, search terms or commands. quote reveals one stored original sentence; compare returns a host-computed comparison of offered facts. Do not call compare alone: combine it with a quote that reveals new evidence, or answer directly from the visible text.
+            Optional evidence tools. Allowed operation/ref pairs: \(list). At most one batch, up to \(maxOperations) operations, UTF-8 <= \(maxBytes) bytes. Reply with only this strict JSON shape to call tools: {"kind":"tools","ops":[{"id":"x1","op":"search","ref":"Q3"}]}. Use only the listed pairs; never provide URLs, search terms or commands. If the visible evidence lacks a verifiable extension beyond the question and lead title, call one offered search or read tool before answering; otherwise answer directly from the visible text. quote reveals one stored original sentence; compare returns a host-computed comparison of offered facts; search runs the offered pre-planned expansion query and reads one new source; read opens one offered candidate.
             """
         }
         return """
-        可选证据工具。允许的操作/引用对：\(list)。最多一批、至多 \(maxOperations) 个操作、UTF-8 不超过 \(maxBytes) 字节。调用工具时只返回严格 JSON：{"kind":"tools","ops":[{"id":"x1","op":"quote","ref":"S1.2"}]}。只能使用上面列出的操作/引用对；不得提供网址、搜索词或命令。quote 返回同批已采纳页中预留的一句原文；compare 返回宿主对已提供事实的比较结果。不要单独调用 compare：请与能展开新证据的 quote 同批使用，或直接根据可见正文回答。
+        可选证据工具。允许的操作/引用对：\(list)。最多一批、至多 \(maxOperations) 个操作、UTF-8 不超过 \(maxBytes) 字节。调用工具时只返回严格 JSON：{"kind":"tools","ops":[{"id":"x1","op":"search","ref":"Q3"}]}。只能使用上面列出的操作/引用对；不得提供网址、搜索词或命令。如果现有正文缺少问题与首条标题之外的可核验扩展信息，请先调用一个已提供的 search 或 read 工具再作答；否则直接根据可见正文回答。quote 返回同批已采纳页中预留的一句原文；compare 返回宿主对已提供事实的比较结果；search 执行预规划的扩展查询并读取一条新来源；read 打开一个已提供的候选来源。
         """
     }
 
@@ -1869,7 +1890,7 @@ private enum ReaderSearchHarnessImplementation {
             || (validation.points.isEmpty
                 && (notes.contains(.noIncrement) || notes.contains(.metricMismatch))) {
             return .rejected(
-                SearchEndReason(validation.reason?.rawValue ?? "noInsight"),
+                .noInsight,
                 validation.reason?.rawValue ?? "noInsight"
             )
         }
@@ -1922,8 +1943,18 @@ private enum ReaderSearchHarnessImplementation {
         state: ReaderSearchHarnessRunState,
         limit: Int
     ) -> (source: AISearchSource, admitted: AdmittedEvidence)? {
+        let sanitized = AISearchPrompts.sanitize(source.text, limit: max(limit, 200))
+        guard !sanitized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let relevance = ReaderAutoSearchRelevance(query: context.question)
+        guard relevance.classify(sanitized) == .relevant else { return nil }
+        if context.intent.hasStrictTimeWindow, let days = context.intent.recency.days {
+            guard let published = source.publishedAt,
+                  published >= context.now().addingTimeInterval(-Double(days) * 86_400) else {
+                return nil
+            }
+        }
         let index = state.nextSourceIndex()
-        let sentences = completeSentences(in: source.text)
+        let sentences = completeSentences(in: sanitized)
         let perPageLimit = min(3000, limit)
         let totalLimit = ReaderAutoSearchSummaryBuilder.maxTotalCharacters
         let alreadyVisible = state.visibleCharacterTotal()
@@ -1963,7 +1994,7 @@ private enum ReaderSearchHarnessImplementation {
             index: index,
             url: url,
             title: title,
-            text: source.text,
+            text: sanitized,
             textLimit: max(context.limits.pageTextCharacters, 200),
             publishedAt: source.publishedAt,
             fetchedAt: source.fetchedAt,
@@ -2542,12 +2573,15 @@ private enum ReaderSearchHarnessImplementation {
             return outcome
         }
         guard let ended = endedPayload else {
-            outcome.outcome = .transport
+            let record = state.validationRecordValue()
+            outcome.outcome = .validation
             outcome.failure = ReaderAutoSearchSummaryFailure(
-                outcome: .transport,
-                code: "request_failed"
+                outcome: .validation,
+                code: "protocol"
             )
-            outcome.notes = [.summaryFailed]
+            outcome.notes = record?.notes.filter { $0 != .summaryFailed }
+                ?? [.insufficientEvidence]
+            outcome.reason = record?.validation.reason
             return outcome
         }
         let detail = ended.detail ?? ""
@@ -2647,12 +2681,15 @@ private enum ReaderSearchHarnessImplementation {
         case .cancelled:
             outcome.cancelled = true
         default:
-            outcome.outcome = .transport
+            let record = state.validationRecordValue()
+            outcome.outcome = .validation
             outcome.failure = ReaderAutoSearchSummaryFailure(
-                outcome: .transport,
-                code: "request_failed"
+                outcome: .validation,
+                code: "validation"
             )
-            outcome.notes = [.summaryFailed]
+            outcome.notes = record?.notes.filter { $0 != .summaryFailed }
+                ?? [.insufficientEvidence]
+            outcome.reason = record?.validation.reason
         }
         return outcome
     }
@@ -2706,14 +2743,16 @@ extension ReaderSearchHarnessAdapter {
         sources: [AISearchSource],
         intent: ReaderAutoSearchIntent,
         question: String,
-        offerTools: Bool
+        offerTools: Bool,
+        supplementReserveCharacters: Int = 0
     ) throws -> WindowProbe {
         let window = try ReaderSearchHarnessImplementation.buildWindow(
             sources: sources,
             intent: intent,
             question: question,
             offerTools: offerTools,
-            visibleOverride: nil
+            visibleOverride: nil,
+            supplementReserveCharacters: supplementReserveCharacters
         )
         return WindowProbe(
             visibleBySource: window.visibleEvidence,

@@ -349,7 +349,7 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             case .subjectMismatch:
                 return .notice(.textMismatch, nil)
             case .unsupportedDetail:
-                return input.isQuestion ? .notice(.noIncrement, nil) : .none
+                return .notice(.noIncrement, nil)
             default:
                 break
             }
@@ -358,14 +358,15 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             return .notice(.insufficientText, nil)
         }
 
-        // 12. Intentional abstention is not an error. It is a line only for
-        // an explicit question; an ordinary topic just keeps its results.
+        // 12. A completed search that produced no usable summary must say so
+        // for ordinary topics as well; it must never look like a silent
+        // success or a vanished AI card.
         if input.outcome == .noInsight {
-            guard input.isQuestion else { return .none }
             return .notice(.noIncrement, nil)
         }
 
         // 13. Configuration, quota, identity, and summary capability.
+
         if let reason = input.reason {
             switch reason {
             case .missingModel:
@@ -483,7 +484,7 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             case .subjectMismatch:
                 return .notice(.textMismatch, nil)
             case .unsupportedDetail:
-                return input.isQuestion ? .notice(.noIncrement, nil) : .none
+                return .notice(.noIncrement, nil)
             }
         }
 
@@ -547,7 +548,9 @@ enum ReaderSearchFeedback: Equatable, Sendable {
                 return .notice(.aiQuota, nil)
             }
             return .notice(.summarySkipped, nil)
-        case .notAttempted, .noEvidence, .noInsight, .success:
+        case .noInsight:
+            return .notice(.noIncrement, nil)
+        case .notAttempted, .noEvidence, .success:
             if input.notes.contains(.noResults) || input.outcome == .success {
                 return .notice(.noHits, nil)
             }

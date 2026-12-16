@@ -263,6 +263,9 @@ enum ReaderAutoSearchNote: String, Sendable, Equatable, CaseIterable {
     /// The model's answer was valid but only restated the question or the lead
     /// result, so it adds nothing. Intentional abstention, not a failure.
     case noIncrement
+    /// A grounded explanation exists, but no verifiable extension was found
+    /// within the available evidence/tool budget.
+    case missingExtension
     /// A source excerpt disagrees with a number the user explicitly asked
     /// about. The source list stays; no definite answer is shown.
     case metricMismatch
@@ -576,6 +579,13 @@ enum ReaderAutoSearchArchivePolicy: String, Sendable, Equatable {
 /// markers from `evidence`; every index here passed an exact-quote check.
 struct ReaderAutoSearchSummary: Sendable, Equatable {
     struct Point: Identifiable, Sendable, Equatable {
+        enum Role: String, Sendable, Equatable {
+            case explain
+            case expand
+            /// Legacy replies without a role keep the original increment rules.
+            case detail
+        }
+
         let id: Int
         let text: String
         /// Source numbers from `sources`, in the order they should be shown.
@@ -583,6 +593,23 @@ struct ReaderAutoSearchSummary: Sendable, Equatable {
         /// Exact excerpts verified against the fetched page text.
         let quotes: [String]
         let support: SupportLevel
+        let role: Role
+
+        init(
+            id: Int,
+            text: String,
+            evidence: [Int],
+            quotes: [String],
+            support: SupportLevel,
+            role: Role = .detail
+        ) {
+            self.id = id
+            self.text = text
+            self.evidence = evidence
+            self.quotes = quotes
+            self.support = support
+            self.role = role
+        }
 
         /// Display body: the model's text plus the app-verified citation
         /// markers. Model-written bracket numbers are stripped before this.
