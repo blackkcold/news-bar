@@ -10,6 +10,7 @@ private let notificationLog = Logger(subsystem: "com.newsbar.app", category: "no
 extension Notification.Name {
     static let rssSourceAdded = Notification.Name("rssSourceAdded")
     static let switchToAITab = Notification.Name("switchToAITab")
+    static let switchToAIPage = Notification.Name("switchToAIPage")
     static let switchToReminder = Notification.Name("switchToReminder")
     static let switchToRSSTab = Notification.Name("switchToRSSTab")
     static let apiKeyConfigured = Notification.Name("apiKeyConfigured")
@@ -883,6 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func openSettings(
         toAITab: Bool = false,
+        aiPage: AITab.Page? = nil,
         toWeiboMonitor: Bool = false,
         toRSS: Bool = false,
         toReminder: Bool = false
@@ -894,6 +896,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             NSApp.activate(ignoringOtherApps: true)
             if toWeiboMonitor {
                 NotificationCenter.default.post(name: .switchToWeiboMonitor, object: nil)
+            } else if let aiPage {
+                NotificationCenter.default.post(name: .switchToAIPage, object: aiPage.rawValue)
             } else if toAITab {
                 NotificationCenter.default.post(name: .switchToAITab, object: nil)
             } else if toRSS {
@@ -904,9 +908,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return
         }
 
+        let showsAI = toAITab || aiPage != nil
         let initialPane: SettingsPane = toWeiboMonitor
             ? .weiboMonitor
-            : (toAITab ? .ai : (toRSS ? .reading : (toReminder ? .notifications : .general)))
+            : (showsAI ? .ai : (toRSS ? .reading : (toReminder ? .notifications : .general)))
 
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: Self.settingsSize),
@@ -921,7 +926,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 initialPane: initialPane,
                 sidebarState: settingsSidebarState,
                 weiboMonitor: weiboMonitor,
-                updater: updater
+                updater: updater,
+                initialAIPage: aiPage ?? .connection
             )
                 .environment(settings)
                 .environment(\.cacheClearAction) { [weak self] in
@@ -1028,6 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 weiboMonitor: weiboMonitor,
                 onOpenSettings: { [weak self] in self?.openSettings() },
                 onConfigureAI: { [weak self] in self?.openSettings(toAITab: true) },
+                onOpenAISettingsPage: { [weak self] page in self?.openSettings(aiPage: page) },
                 onOpenResearchCenter: { [weak self] recordID in
                     Task { @MainActor in
                         guard let self else { return }

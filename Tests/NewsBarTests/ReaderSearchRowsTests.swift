@@ -79,6 +79,53 @@ final class ReaderSearchRowsTests: XCTestCase {
         XCTAssertNotNil(expanded.row(id: sixthID))
     }
 
+    func testLocalOnlyFifteenRowsStayFifteenAndPrimaryExcludesResearchAndPartial() {
+        let localEntries = (0..<15).map { index in
+            let item = NewsItem(
+                title: "Local \(index)",
+                url: "https://news.example/local-only-\(index)",
+                source: .weibo
+            )
+            return QuickSearchRowEntry(result: .news(item), duplicates: [])
+        }
+        let partial = QuickSearchRowEntry(
+            result: .news(NewsItem(
+                title: "Partial",
+                url: "https://news.example/partial-only",
+                source: .weibo
+            )),
+            duplicates: []
+        )
+        let research = QuickSearchRowEntry(
+            result: .workspace(.evidence(
+                id: "research-only",
+                subjectID: "subject",
+                title: "Research",
+                snippet: "snippet",
+                url: "https://news.example/research"
+            )),
+            duplicates: []
+        )
+        let snapshot = QuickSearchPresentationSnapshot(
+            primaryRows: localEntries + [research],
+            partialRows: [partial]
+        )
+        let rows = ReaderSearchRows.compose(
+            local: snapshot,
+            web: [],
+            expanded: true,
+            researchOpen: true,
+            partialOpen: true
+        )
+        XCTAssertEqual(rows.primary.count, 15, "local-only count excludes research and partial rows")
+        XCTAssertEqual(rows.research.count, 1)
+        XCTAssertEqual(rows.partial.count, 1)
+        XCTAssertTrue(rows.primary.allSatisfy {
+            if case .local = $0.payload { return true }
+            return false
+        })
+    }
+
     func testCrossSourceDuplicateReducesCountByOne() {
         let web = [
             webCandidate(url: "https://news.example/local-0?utm_source=web", title: "重复网页", providerRank: 1),

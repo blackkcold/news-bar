@@ -551,7 +551,8 @@ final class ReaderAutoSearchRuntime: @unchecked Sendable {
                         maxAttempts: 2,
                         maxProviderAttempts: 1,
                         ticket: ticket,
-                        cachePolicy: .runOnly(scope)
+                        cachePolicy: .runOnly(scope),
+                        deadline: ReaderAutoSearchCallBudget.deadline
                     )
                 },
                 read: readHandler,

@@ -82,7 +82,9 @@ enum SearchRunDispatchOutcome: Sendable {
 enum SearchRunDispatchError: Error, Equatable, Sendable {
     case budgetExhausted
     case automaticDailyCap
+    case automaticQuotaUnavailable
     case quotaExhausted
+    case sourceTimeout
 }
 
 private enum SearchDispatchCommit: Sendable {
@@ -105,17 +107,23 @@ final class SearchDispatchPermit: @unchecked Sendable {
     private let scope: SearchRunScope
     let generation: UInt64
     private let commit: SearchDispatchCommit?
+    private let deadline: Date?
+    private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var usedForTransport = false
 
     fileprivate init(
         scope: SearchRunScope,
         generation: UInt64,
-        commit: SearchDispatchCommit?
+        commit: SearchDispatchCommit?,
+        deadline: Date?,
+        now: @escaping @Sendable () -> Date
     ) {
         self.scope = scope
         self.generation = generation
         self.commit = commit
+        self.deadline = deadline
+        self.now = now
     }
 
     private func claimTransportUse() -> Bool {
@@ -136,6 +144,10 @@ final class SearchDispatchPermit: @unchecked Sendable {
         guard await scope.verifyAuthorization(),
               scope.isActive(generation: generation) else {
             throw CancellationError()
+        }
+        try Task.checkCancellation()
+        if let deadline, now() >= deadline {
+            throw SearchRunDispatchError.sourceTimeout
         }
         guard let commit else { return }
         let generation = self.generation
@@ -163,6 +175,8 @@ final class SearchDispatchPermit: @unchecked Sendable {
                 keyed: keyed,
                 trafficClass: trafficClass,
                 automaticDailyLimit: automaticDailyLimit,
+                deadline: deadline,
+                now: now,
                 gate: {
                     scope.consumeTicketAtTransport(ticket: ticket, generation: generation)
                 },
@@ -175,8 +189,12 @@ final class SearchDispatchPermit: @unchecked Sendable {
                 return
             case .automaticDailyCap:
                 throw SearchRunDispatchError.automaticDailyCap
+            case .automaticQuotaUnavailable:
+                throw SearchRunDispatchError.automaticQuotaUnavailable
             case .quotaExhausted:
                 throw SearchRunDispatchError.quotaExhausted
+            case .sourceTimeout:
+                throw SearchRunDispatchError.sourceTimeout
             case .unauthorized, .cancelled:
                 throw CancellationError()
             case .budgetExhausted:
@@ -275,7 +293,9 @@ final class SearchRunScope: @unchecked Sendable {
         provider: SearchProviderID? = nil,
         keyed: Bool = false,
         trafficClass: SearchTrafficClass = .manual,
-        automaticDailyLimit: Int? = nil
+        automaticDailyLimit: Int? = nil,
+        deadline: Date? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) async -> SearchRunDispatchOutcome {
         guard await verifyAuthorization() else { return .unauthorized }
         if let ticket, ticket.remaining <= 0 { return .budgetExhausted }
@@ -294,10 +314,14 @@ final class SearchRunScope: @unchecked Sendable {
         } else {
             commit = nil
         }
-        return makeReadyPermit(commit)
+        return makeReadyPermit(commit, deadline: deadline, now: now)
     }
 
-    private func makeReadyPermit(_ commit: SearchDispatchCommit?) -> SearchRunDispatchOutcome {
+    private func makeReadyPermit(
+        _ commit: SearchDispatchCommit?,
+        deadline: Date?,
+        now: @escaping @Sendable () -> Date
+    ) -> SearchRunDispatchOutcome {
         lock.lock()
         defer { lock.unlock() }
         guard !invalidated else { return .unauthorized }
@@ -305,7 +329,9 @@ final class SearchRunScope: @unchecked Sendable {
             SearchDispatchPermit(
                 scope: self,
                 generation: runGeneration,
-                commit: commit
+                commit: commit,
+                deadline: deadline,
+                now: now
             )
         )
     }
@@ -447,7 +473,8 @@ actor SearchRouter {
         useCache: Bool = true,
         maxAge: TimeInterval? = nil,
         ticket: SearchAttemptTicket? = nil,
-        cachePolicy: SearchCachePolicy = .shared
+        cachePolicy: SearchCachePolicy = .shared,
+        deadline: Date? = nil
     ) async throws -> SearchBatch {
         let current = now()
         let cacheKey = Self.cacheKey(for: query, configuration: configuration)
@@ -463,11 +490,23 @@ actor SearchRouter {
             runScope = scope
             cacheEpoch = nil
             guard await scope.verifyAuthorization() else { throw CancellationError() }
+            try Task.checkCancellation()
+            if let deadline, now() >= deadline {
+                throw SearchUnavailableError(failures: [
+                    SearchProviderFailure(provider: nil, reason: .timeout),
+                ])
+            }
             if let data = scope.cachedSearchResult(for: cacheKey),
                let cached = try? JSONDecoder().decode(CachedSearchResult.self, from: data) {
                 guard await scope.verifyAuthorization(),
                       !scope.isInvalidated else {
                     throw CancellationError()
+                }
+                try Task.checkCancellation()
+                if let deadline, now() >= deadline {
+                    throw SearchUnavailableError(failures: [
+                        SearchProviderFailure(provider: nil, reason: .timeout),
+                    ])
                 }
                 return SearchBatch(
                     hits: Array(cached.hits.prefix(query.maxResults)),
@@ -574,11 +613,26 @@ actor SearchRouter {
             let keyed = !key.isEmpty
             var retried = false
             var countedProvider = false
-            while true {
+            providerAttempt: while true {
                 try Task.checkCancellation()
+                if let deadline, now() >= deadline {
+                    failures.append(
+                        SearchProviderFailure(provider: provider.id, reason: .timeout)
+                    )
+                    failovers += 1
+                    break providerAttempt
+                }
                 if let runScope {
                     guard await runScope.verifyAuthorization() else {
                         throw CancellationError()
+                    }
+                    try Task.checkCancellation()
+                    if let deadline, now() >= deadline {
+                        failures.append(
+                            SearchProviderFailure(provider: provider.id, reason: .timeout)
+                        )
+                        failovers += 1
+                        break providerAttempt
                     }
                 }
                 guard attempts.remaining > 0 else {
@@ -630,7 +684,9 @@ actor SearchRouter {
                             provider: provider.id,
                             keyed: keyed,
                             trafficClass: attempts.trafficClass,
-                            automaticDailyLimit: attempts.automaticDailyLimit
+                            automaticDailyLimit: attempts.automaticDailyLimit,
+                            deadline: deadline,
+                            now: now
                         ) {
                         case .unauthorized:
                             throw CancellationError()
@@ -640,6 +696,18 @@ actor SearchRouter {
                             )
                             throw SearchUnavailableError(failures: failures)
                         case .ready(let permit):
+                            try Task.checkCancellation()
+                            if let deadline, now() >= deadline {
+                                failures.append(
+                                    SearchProviderFailure(provider: provider.id, reason: .timeout)
+                                )
+                                failovers += 1
+                                break providerAttempt
+                            }
+                            if let runGeneration,
+                               !runScope.isActive(generation: runGeneration) {
+                                throw CancellationError()
+                            }
                             if !countedProvider {
                                 providerDispatches += 1
                                 countedProvider = true
@@ -661,8 +729,30 @@ actor SearchRouter {
                         }
                         hits = try await provider.search(query, key: key)
                     }
+                    // Cancellation or a run deadline owns the final outcome;
+                    // a late provider response must not be cached or returned.
+                    try Task.checkCancellation()
+                    if let deadline, now() >= deadline {
+                        failures.append(
+                            SearchProviderFailure(provider: provider.id, reason: .timeout)
+                        )
+                        failovers += 1
+                        break providerAttempt
+                    }
                     if let runScope {
                         guard await runScope.verifyAuthorization() else {
+                            throw CancellationError()
+                        }
+                        try Task.checkCancellation()
+                        if let deadline, now() >= deadline {
+                            failures.append(
+                                SearchProviderFailure(provider: provider.id, reason: .timeout)
+                            )
+                            failovers += 1
+                            break providerAttempt
+                        }
+                        if let runGeneration,
+                           !runScope.isActive(generation: runGeneration) {
                             throw CancellationError()
                         }
                     }
@@ -691,7 +781,18 @@ actor SearchRouter {
                         failures: failures
                     )
                     if let runScope {
-                        guard let runGeneration else { throw CancellationError() }
+                        try Task.checkCancellation()
+                        if let deadline, now() >= deadline {
+                            failures.append(
+                                SearchProviderFailure(provider: provider.id, reason: .timeout)
+                            )
+                            failovers += 1
+                            break providerAttempt
+                        }
+                        guard let runGeneration,
+                              runScope.isActive(generation: runGeneration) else {
+                            throw CancellationError()
+                        }
                         let payload = CachedSearchResult(
                             hits: batch.hits,
                             providers: batch.providers,
@@ -723,6 +824,24 @@ actor SearchRouter {
                             SearchProviderFailure(provider: nil, reason: .automaticDailyCap)
                         )
                         throw SearchUnavailableError(failures: failures)
+                    case .automaticQuotaUnavailable:
+                        failures.append(
+                            SearchProviderFailure(
+                                provider: nil,
+                                reason: .automaticQuotaUnavailable
+                            )
+                        )
+                        throw SearchUnavailableError(failures: failures)
+                    case .sourceTimeout:
+                        if countedProvider {
+                            providerDispatches = max(0, providerDispatches - 1)
+                            countedProvider = false
+                        }
+                        failures.append(
+                            SearchProviderFailure(provider: provider.id, reason: .timeout)
+                        )
+                        failovers += 1
+                        break providerAttempt
                     case .quotaExhausted:
                         if countedProvider {
                             providerDispatches = max(0, providerDispatches - 1)
@@ -732,7 +851,10 @@ actor SearchRouter {
                         failures.append(
                             SearchProviderFailure(provider: provider.id, reason: .quotaExhausted)
                         )
-                        break
+                        // Quota is refused before the ticket gate commits and
+                        // before any HTTP send. Leave this provider immediately
+                        // instead of spinning on the same request.
+                        break providerAttempt
                     }
                 } catch let error as SearchUnavailableError {
                     throw error
@@ -811,8 +933,18 @@ actor SearchRouter {
                     }
 
                     if (mapped.isServerError || mapped == .timeout), !retried {
-                        retried = true
-                        continue
+                        // Only genuinely transient failures retry, and only
+                        // once while both a ticket and enough run time remain.
+                        // An exhausted ticket keeps the existing budget error.
+                        if attempts.remaining <= 0 {
+                            retried = true
+                            continue
+                        }
+                        let remainingTime = deadline.map { $0.timeIntervalSince(now()) } ?? .infinity
+                        if remainingTime > 0.25 {
+                            retried = true
+                            continue
+                        }
                     }
 
                     switch mapped {
@@ -1060,7 +1192,9 @@ actor SearchRouter {
 
 extension SearchProviderError {
     var isServerError: Bool {
-        if case .server = self { return true }
+        if case .server(let status) = self {
+            return (500...599).contains(status)
+        }
         return false
     }
 }

@@ -402,6 +402,87 @@ final class ReaderSearchRunOnlyIsolationTests: XCTestCase {
         XCTAssertEqual(secondTicket.used, 0)
     }
 
+    func testRunOnlyQuotaExhaustedExitsProviderWithoutTicketAndAllowsParallelMCPFailover() async throws {
+        let quota = SearchQuotaStore(fileURL: nil, now: { runOnlyNow })
+        await quota.exhaust(for: .tavily, keyed: false)
+        let cache = ResearchCacheStore(directoryURL: try researchTestDirectory())
+
+        // A single exhausted provider leaves immediately: no loop, no ticket,
+        // no dispatch, no daily-counter consumption.
+        let tavilyOnly = RunOnlyScriptedProvider(
+            id: .tavily,
+            script: [.success([runOnlyHit("https://www.reuters.com/never")])]
+        )
+        let singleRouter = SearchRouter(
+            providers: [tavilyOnly],
+            cache: cache,
+            now: { runOnlyNow },
+            ledger: nil,
+            quota: quota
+        )
+        let singleTicket = SearchAttemptTicket(
+            limit: 6,
+            trafficClass: .automaticSearch,
+            automaticDailyLimit: 20
+        )
+        let singleScope = SearchRunScope(requiredEpoch: 97) { .granted(epoch: 97) }
+        do {
+            _ = try await singleRouter.search(
+                runOnlyQuery("quota exhausted"),
+                configuration: runOnlyConfiguration(),
+                maxAttempts: 2,
+                maxProviderAttempts: 1,
+                ticket: singleTicket,
+                cachePolicy: .runOnly(singleScope)
+            )
+            XCTFail("expected quota refusal")
+        } catch let error as SearchUnavailableError {
+            XCTAssertTrue(error.failures.contains { $0.reason == .quotaExhausted })
+        }
+        XCTAssertEqual(tavilyOnly.calls, 0)
+        XCTAssertEqual(singleTicket.used, 0)
+        let afterSingle = await quota.automaticSearchUsage(limit: 20)
+        XCTAssertEqual(afterSingle.usedToday, 0)
+
+        // With the explicitly enabled keyless Parallel MCP present, the
+        // pre-dispatch refusal does not consume the one real provider slot.
+        let tavily = RunOnlyScriptedProvider(
+            id: .tavily,
+            script: [.success([runOnlyHit("https://www.reuters.com/never")])]
+        )
+        let mcp = RunOnlyScriptedProvider(
+            id: .parallelMCP,
+            script: [.success([runOnlyHit("https://mcp.example/result", provider: .parallelMCP)])]
+        )
+        let router = SearchRouter(
+            providers: [tavily, mcp],
+            cache: cache,
+            now: { runOnlyNow },
+            ledger: nil,
+            quota: quota
+        )
+        let ticket = SearchAttemptTicket(
+            limit: 6,
+            trafficClass: .automaticSearch,
+            automaticDailyLimit: 20
+        )
+        let scope = SearchRunScope(requiredEpoch: 98) { .granted(epoch: 98) }
+        let batch = try await router.search(
+            runOnlyQuery("quota fallback"),
+            configuration: SearchRouterConfiguration(enabled: [.tavily, .parallelMCP], keys: [:]),
+            maxAttempts: 2,
+            maxProviderAttempts: 1,
+            ticket: ticket,
+            cachePolicy: .runOnly(scope)
+        )
+        XCTAssertEqual(batch.providers, [.parallelMCP])
+        XCTAssertEqual(tavily.calls, 0)
+        XCTAssertEqual(mcp.calls, 1)
+        XCTAssertEqual(ticket.used, 1)
+        let afterFallback = await quota.automaticSearchUsage(limit: 20)
+        XCTAssertEqual(afterFallback.usedToday, 1)
+    }
+
     func testRunOnlyChecksTicketOnRetryAndStopsOnMidwayRevocation() async throws {
         let cache = ResearchCacheStore(directoryURL: try researchTestDirectory())
         let configuration = runOnlyConfiguration()
@@ -566,6 +647,7 @@ final class ReaderSearchRunOnlyIsolationTests: XCTestCase {
             XCTFail("expected automatic daily cap")
         } catch let error as SearchUnavailableError {
             XCTAssertTrue(error.failures.contains { $0.reason == .automaticDailyCap })
+            XCTAssertFalse(error.failures.contains { $0.reason == .automaticQuotaUnavailable })
         }
         XCTAssertEqual(cappedTicket.used, 0)
         XCTAssertEqual(cappedProvider.calls, 0)
@@ -606,13 +688,59 @@ final class ReaderSearchRunOnlyIsolationTests: XCTestCase {
             )
             XCTFail("expected persistence failure to fail closed")
         } catch let error as SearchUnavailableError {
-            XCTAssertTrue(error.failures.contains { $0.reason == .automaticDailyCap })
+            XCTAssertTrue(error.failures.contains { $0.reason == .automaticQuotaUnavailable })
+            XCTAssertFalse(error.failures.contains { $0.reason == .automaticDailyCap })
         }
         XCTAssertEqual(failingTicket.used, 0)
         XCTAssertEqual(failingProvider.calls, 0)
         usage = await failingQuota.automaticSearchUsage(limit: 20)
         XCTAssertEqual(usage.usedToday, 0)
         snapshot = await failingQuota.snapshot(for: .tavily, keyed: false, at: runOnlyNow)
+        XCTAssertEqual(snapshot.usedToday, 0)
+    }
+
+    func testRunOnlyUnreadableQuotaLedgerReportsUnavailableWithoutDispatch() async throws {
+        let directory = try researchTestDirectory()
+        let corruptFile = directory.appendingPathComponent("corrupt-quota.json")
+        try Data("{not-json".utf8).write(to: corruptFile)
+        let quota = SearchQuotaStore(fileURL: corruptFile, now: { runOnlyNow })
+        let availability = await quota.ledgerAvailability()
+        XCTAssertEqual(availability, .corrupt)
+        let cache = ResearchCacheStore(directoryURL: try researchTestDirectory())
+        let provider = RunOnlyScriptedProvider(
+            id: .tavily,
+            script: [.success([runOnlyHit("https://www.reuters.com/never")])]
+        )
+        let router = SearchRouter(
+            providers: [provider],
+            cache: cache,
+            now: { runOnlyNow },
+            ledger: nil,
+            quota: quota
+        )
+        let ticket = SearchAttemptTicket(
+            limit: 3,
+            trafficClass: .automaticSearch,
+            automaticDailyLimit: 20
+        )
+        let scope = SearchRunScope(requiredEpoch: 49) { .granted(epoch: 49) }
+        do {
+            _ = try await router.search(
+                runOnlyQuery("账本不可用"),
+                configuration: runOnlyConfiguration(),
+                ticket: ticket,
+                cachePolicy: .runOnly(scope)
+            )
+            XCTFail("expected unverifiable quota to fail closed")
+        } catch let error as SearchUnavailableError {
+            XCTAssertTrue(error.failures.contains { $0.reason == .automaticQuotaUnavailable })
+            XCTAssertFalse(error.failures.contains { $0.reason == .automaticDailyCap })
+        }
+        XCTAssertEqual(provider.calls, 0)
+        XCTAssertEqual(ticket.used, 0)
+        let usage = await quota.automaticSearchUsage(limit: 20)
+        XCTAssertEqual(usage.usedToday, 0)
+        let snapshot = await quota.snapshot(for: .tavily, keyed: false, at: runOnlyNow)
         XCTAssertEqual(snapshot.usedToday, 0)
     }
 
@@ -682,6 +810,43 @@ final class ReaderSearchRunOnlyIsolationTests: XCTestCase {
         let request = try XCTUnwrap(captured.current.first)
         XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
         XCTAssertFalse(request.httpShouldHandleCookies)
+    }
+
+    func testRunOnlyPermitDeadlineRejectsBeforeTicketAndQuotaCommit() async throws {
+        let quota = SearchQuotaStore(fileURL: nil, now: { runOnlyNow })
+        let ticket = SearchAttemptTicket(
+            limit: 3,
+            trafficClass: .automaticSearch,
+            automaticDailyLimit: 20
+        )
+        let scope = SearchRunScope(requiredEpoch: 99) { .granted(epoch: 99) }
+        let expired = runOnlyNow.addingTimeInterval(-1)
+        let outcome = await scope.prepareDispatch(
+            ticket: ticket,
+            quota: quota,
+            provider: .tavily,
+            keyed: false,
+            trafficClass: .automaticSearch,
+            automaticDailyLimit: 20,
+            deadline: expired,
+            now: { runOnlyNow }
+        )
+        guard case .ready(let permit) = outcome else {
+            return XCTFail("preparing a permit is still zero-cost even if it expires")
+        }
+        do {
+            try await permit.validateBeforeTransport()
+            XCTFail("an expired automatic permit must not commit or send")
+        } catch let error as SearchRunDispatchError {
+            XCTAssertEqual(error, .sourceTimeout)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        XCTAssertEqual(ticket.used, 0)
+        let usage = await quota.automaticSearchUsage(limit: 20)
+        XCTAssertEqual(usage.usedToday, 0)
+        let snapshot = await quota.snapshot(for: .tavily, keyed: false, at: runOnlyNow)
+        XCTAssertEqual(snapshot.usedToday, 0)
     }
 
     // MARK: - StrictFetcher run-only isolation

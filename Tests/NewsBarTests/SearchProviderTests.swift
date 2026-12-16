@@ -174,6 +174,33 @@ final class SearchProviderTests: XCTestCase {
         }
     }
 
+    func testOnlyTransientServerErrorsAreMarkedRetryable() {
+        XCTAssertFalse(SearchProviderError.server(400).isServerError)
+        XCTAssertFalse(SearchProviderError.server(422).isServerError)
+        XCTAssertFalse(SearchProviderError.server(302).isServerError)
+        XCTAssertTrue(SearchProviderError.server(503).isServerError)
+    }
+
+    func testAutomaticQueryTimeoutReachesProviderRequest() async throws {
+        let recorder = Recorder()
+        let provider = TavilySearchProvider(transport: { request in
+            recorder.append(request)
+            return (Data(#"{"results":[]}"#.utf8), self.http(200))
+        })
+        let bounded = SearchQuery(
+            text: "限时查询",
+            recency: .month,
+            language: "zh-CN",
+            maxResults: 8,
+            timeout: 1.5
+        )
+        _ = try await provider.search(bounded, key: "")
+        let request = try XCTUnwrap(recorder.last)
+        XCTAssertEqual(request.timeoutInterval, 1.5, accuracy: 0.001)
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any])
+        XCTAssertEqual(body["max_results"] as? Int, 8)
+    }
+
     func testTransportTimeoutMapping() async {
         let provider = BraveSearchProvider(transport: { _ in throw URLError(.timedOut) })
         do {

@@ -19,6 +19,7 @@ struct ReaderAuxiliaryRail: View {
     let onOpenResult: (URL) -> Void
     let onOpenSource: (URL) -> Void
     let onConfigureAI: () -> Void
+    var onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil
     var onOpenWorkspaceResult: (WorkspaceSearchResult) -> Void = { _ in }
     let onClose: () -> Void
     let onOpenCitation: (PageSummaryCitation) -> Void
@@ -405,6 +406,7 @@ struct ReaderAuxiliaryRail: View {
             onOpenResult: onOpenResult,
             onOpenSource: onOpenSource,
             onConfigureAI: onConfigureAI,
+            onOpenAISettingsPage: onOpenAISettingsPage,
             onOpenWorkspaceResult: onOpenWorkspaceResult,
             onCloseSurface: onClose,
             archiveRequest: archiveRequest,

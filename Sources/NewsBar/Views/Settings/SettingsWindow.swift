@@ -69,6 +69,7 @@ struct SettingsWindow: View {
     private let weiboMonitor: WeiboMonitorViewModel?
     private let updater: SparkleUpdater?
     private let renderSnapshot: SettingsPaneRenderSnapshot?
+    @State private var requestedAIPage: AITab.Page
 
     init(
         initialPane: SettingsPane = .general,
@@ -76,9 +77,11 @@ struct SettingsWindow: View {
         sidebarState: SettingsSidebarState = SettingsSidebarState(),
         weiboMonitor: WeiboMonitorViewModel? = nil,
         updater: SparkleUpdater? = nil,
-        renderSnapshot: SettingsPaneRenderSnapshot? = nil
+        renderSnapshot: SettingsPaneRenderSnapshot? = nil,
+        initialAIPage: AITab.Page = .connection
     ) {
         _paneSelection = State(initialValue: paneSelection ?? SettingsPaneSelection(initialPane: initialPane))
+        _requestedAIPage = State(initialValue: initialAIPage)
         self.sidebarState = sidebarState
         self.weiboMonitor = weiboMonitor
         self.updater = updater
@@ -108,7 +111,17 @@ struct SettingsWindow: View {
             paneSelection.select(.weiboMonitor)
         }
         .onReceive(NotificationCenter.default.publisher(for: .switchToAITab)) { _ in
+            if presentedPane != .ai {
+                requestedAIPage = .connection
+            }
             paneSelection.select(.ai)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .switchToAIPage)) { notification in
+            if let raw = notification.object as? String,
+               let target = AITab.Page(rawValue: raw) {
+                requestedAIPage = target
+                paneSelection.select(.ai)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .switchToReminder)) { _ in
             paneSelection.select(.notifications)
@@ -252,7 +265,7 @@ struct SettingsWindow: View {
         switch presentedPane {
         case .general: GeneralTab(updater: updater)
         case .reading: RSSTab()
-        case .ai: AITab()
+        case .ai: AITab(pageBinding: $requestedAIPage)
         case .notifications: ReminderTab()
         case .weiboMonitor: WeiboMonitorTab(monitor: weiboMonitor)
         case .privacy: PrivacyTab()

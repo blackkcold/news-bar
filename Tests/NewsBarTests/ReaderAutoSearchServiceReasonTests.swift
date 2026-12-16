@@ -164,6 +164,32 @@ final class ReaderAutoSearchServiceReasonTests: XCTestCase {
         XCTAssertEqual(filtered?.diagnostics.candidateCount, 0)
     }
 
+    func testUnverifiableAutomaticQuotaEndsLocalOnlyWithDistinctReason() async {
+        let deps = rsDeps(
+            search: { _, _, _ in
+                throw SearchUnavailableError(failures: [
+                    SearchProviderFailure(provider: nil, reason: .automaticQuotaUnavailable),
+                ])
+            }
+        )
+        let events = await rsCollect(
+            ReaderAutoSearchService(dependencies: deps).run(query: "iPhone 17 销量")
+        )
+        guard case .ended(.localOnly(let reason))? = events.last else {
+            return XCTFail("expected a terminal local-only quota state")
+        }
+        XCTAssertEqual(reason, .automaticQuotaUnavailable)
+        XCTAssertFalse(events.contains { event in
+            if case .ended(.localOnly(.automaticBudgetUnavailable)) = event { return true }
+            return false
+        })
+        let finalFailures = events.compactMap { event -> [SearchProviderFailure]? in
+            guard case .candidates(let batch) = event, batch.isFinal else { return nil }
+            return batch.failures
+        }.last ?? []
+        XCTAssertTrue(finalFailures.contains { $0.reason == .automaticQuotaUnavailable })
+    }
+
     func testZeroCandidatesReachedDeadlineReportsSearchTimeout() async {
         let clock = RSReasonLocked(Date(timeIntervalSince1970: 2_000_000_000))
         let deps = rsDeps(

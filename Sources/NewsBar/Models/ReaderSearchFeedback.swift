@@ -10,6 +10,8 @@ enum SummaryIssue: Equatable, Sendable, CaseIterable {
     case quota
     case dispatchLimit
     case httpRejected
+    case requestRejected
+    case protocolViolation
 }
 
 /// The single status slot for reader search.
@@ -54,8 +56,14 @@ enum ReaderSearchFeedback: Equatable, Sendable {
         case noRelevantHits
         case searchTimeout
         case searchUnavailable
+        case searchRateLimited
+        case searchRejected
+        case providerQuota
+        case partialSources
+        case searchInterrupted
         case searchLimit
         case dailySearchQuota
+        case searchQuotaUnavailable
         case noProvider
         case insufficientText
         case outsideWindow
@@ -76,6 +84,8 @@ enum ReaderSearchFeedback: Equatable, Sendable {
         case summaryConnectionFailed
         case summaryTimeout
         case summaryFormatInvalid
+        case summaryRequestRejected
+        case summaryProtocolError
         case verificationFailed
     }
 
@@ -109,6 +119,9 @@ enum ReaderSearchFeedback: Equatable, Sendable {
         var outcome: ReaderAutoSearchSummaryOutcome = .notAttempted
         var reason: ReaderAutoSearchReason?
         var notes: [ReaderAutoSearchNote] = []
+        /// Sanitized provider failures for this session (provider id + fixed
+        /// failure reason only; never query text, URLs or raw responses).
+        var providerFailures: [SearchProviderFailure] = []
         var canRetry = false
         var localOnlyReason: ReaderAutoSearchLocalOnlyReason?
         var failureCode: ReaderAutoSearchFailure.Code?
@@ -142,6 +155,7 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             fresh.outcome = .notAttempted
             fresh.reason = nil
             fresh.notes = []
+            fresh.providerFailures = []
             fresh.canRetry = false
             fresh.localOnlyReason = nil
             fresh.failureCode = nil
@@ -166,6 +180,8 @@ enum ReaderSearchFeedback: Equatable, Sendable {
                 return .notice(.localSearchOnly, localSettingsAction(input))
             case .automaticBudgetUnavailable:
                 return .notice(.dailySearchQuota, nil)
+            case .automaticQuotaUnavailable:
+                return .notice(.searchQuotaUnavailable, nil)
             case .noProviders:
                 return .notice(.noProvider, .settings)
             case .emptyQuery:
@@ -212,7 +228,33 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             switch input.failureCode {
             case .emptyQuery:
                 return .none
-            case .searchUnavailable, .unexpected, .none:
+            case .unexpected:
+                if input.summaryIssue == .protocolViolation {
+                    return .notice(.summaryProtocolError, nil)
+                }
+                return .notice(.searchInterrupted, nil)
+            case .searchUnavailable, .none:
+                // Prefer a proven global timeout, then the existing precise
+                // provider/notes classification instead of flattening a
+                // failed search into "unavailable".
+                if input.notes.contains(.deadlineReached) {
+                    return .notice(.searchTimeout, .searchAgain)
+                }
+                if let failure = providerFailureNotice(input.providerFailures) {
+                    return .notice(failure.message, failure.action)
+                }
+                if input.notes.contains(.automaticQuotaUnavailable) {
+                    return .notice(.searchQuotaUnavailable, nil)
+                }
+                if input.notes.contains(.automaticBudgetUnavailable) {
+                    return .notice(.dailySearchQuota, nil)
+                }
+                if input.notes.contains(.noProviders) {
+                    return .notice(.noProvider, .settings)
+                }
+                if input.notes.contains(.budgetExhausted) {
+                    return .notice(.searchLimit, nil)
+                }
                 return .notice(.searchUnavailable, .searchAgain)
             }
         case .localOnly:
@@ -272,6 +314,8 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             return .notice(.localSearchOnly, localSettingsAction(input))
         case .automaticBudgetUnavailable:
             return .notice(.dailySearchQuota, nil)
+        case .automaticQuotaUnavailable:
+            return .notice(.searchQuotaUnavailable, nil)
         case .noProviders:
             return .notice(.noProvider, .settings)
         }
@@ -353,6 +397,10 @@ enum ReaderSearchFeedback: Equatable, Sendable {
                 return .notice(.summaryLimit, nil)
             case .httpRejected:
                 return .notice(.summaryAuthFailed, input.canRetry ? .retrySummary : .settings)
+            case .requestRejected:
+                return .notice(.summaryRequestRejected, nil)
+            case .protocolViolation:
+                return .notice(.summaryProtocolError, nil)
             }
         }
 
@@ -381,6 +429,9 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             // confident answer.
             return .notice(.verificationFailed, input.canRetry ? .retrySummary : nil)
         case .notAttempted, .noEvidence, .noInsight:
+            if !input.providerFailures.isEmpty {
+                return .notice(.partialSources, nil)
+            }
             return .none
         }
     }
@@ -392,6 +443,25 @@ enum ReaderSearchFeedback: Equatable, Sendable {
                 return .notice(.noHits, nil)
             case .noRelevantHits:
                 return .notice(.noRelevantHits, nil)
+            default:
+                break
+            }
+        }
+
+        // A proven global phase timeout is not hidden by historical provider
+        // failures from an earlier query/provider in the same run.
+        if input.reason == .searchTimeout || input.notes.contains(.deadlineReached) {
+            return .notice(.searchTimeout, .searchAgain)
+        }
+
+        if let failure = providerFailureNotice(input.providerFailures) {
+            return .notice(failure.message, failure.action)
+        }
+
+        if let reason = input.reason {
+            switch reason {
+            case .noHits, .noRelevantHits:
+                break
             case .searchTimeout:
                 return .notice(.searchTimeout, .searchAgain)
             case .missingModel:
@@ -417,6 +487,9 @@ enum ReaderSearchFeedback: Equatable, Sendable {
             }
         }
 
+        if input.notes.contains(.automaticQuotaUnavailable) {
+            return .notice(.searchQuotaUnavailable, nil)
+        }
         if input.notes.contains(.automaticBudgetUnavailable) {
             return .notice(.dailySearchQuota, nil)
         }
@@ -447,6 +520,10 @@ enum ReaderSearchFeedback: Equatable, Sendable {
                 return .notice(.summaryLimit, nil)
             case .httpRejected:
                 return .notice(.summaryAuthFailed, input.canRetry ? .retrySummary : .settings)
+            case .requestRejected:
+                return .notice(.summaryRequestRejected, nil)
+            case .protocolViolation:
+                return .notice(.summaryProtocolError, nil)
             }
         }
 
@@ -481,6 +558,75 @@ enum ReaderSearchFeedback: Equatable, Sendable {
     private static func localSettingsAction(_ input: Input) -> Action? {
         input.consent == .localOnly ? .settings : nil
     }
+
+    /// Maps typed provider failures to one sanitized, actionable status.
+    /// Temporary failures offer a retry; cooldown/quota/rejection do not
+    /// invite an immediate repeat; an unfilled provider configuration points
+    /// to the real search settings.
+    private static func providerFailureNotice(
+        _ failures: [SearchProviderFailure]
+    ) -> (message: Message, action: Action?)? {
+        guard !failures.isEmpty else { return nil }
+        let reasons = failures.map(\.reason)
+        if reasons.contains(.automaticDailyCap) {
+            return (.dailySearchQuota, nil)
+        }
+        if reasons.contains(.automaticQuotaUnavailable) {
+            return (.searchQuotaUnavailable, nil)
+        }
+        if reasons.contains(.budgetExhausted) || reasons.contains(.attemptLimit) {
+            return (.searchLimit, nil)
+        }
+        if reasons.allSatisfy({ $0 == .disabled || $0 == .missingKey }) {
+            return (.noProvider, .settings)
+        }
+        if reasons.allSatisfy({ $0 == .emptyResults }) {
+            return (.noHits, nil)
+        }
+        let temporary: (SearchFailureReason) -> Bool = { reason in
+            switch reason {
+            case .server(let status):
+                return (500...599).contains(status)
+            case .timeout, .transport, .malformedResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        if reasons.contains(where: temporary) {
+            if reasons.allSatisfy({ $0 == .timeout }) {
+                return (.searchTimeout, .searchAgain)
+            }
+            return (.searchUnavailable, .searchAgain)
+        }
+        if reasons.contains(.quotaExhausted) {
+            return (.providerQuota, nil)
+        }
+        let rateLimited: (SearchFailureReason) -> Bool = { reason in
+            switch reason {
+            case .rateLimited, .coolingDown:
+                return true
+            default:
+                return false
+            }
+        }
+        if reasons.contains(where: rateLimited) {
+            return (.searchRateLimited, nil)
+        }
+        let rejected: (SearchFailureReason) -> Bool = { reason in
+            switch reason {
+            case .authRejected, .forbidden, .missingKey, .disabled,
+                 .emptyQuery, .server:
+                return true
+            default:
+                return false
+            }
+        }
+        if reasons.contains(where: rejected) {
+            return (.searchRejected, nil)
+        }
+        return (.searchUnavailable, .searchAgain)
+    }
 }
 
 /// Localized copy and action labels for `ReaderSearchFeedback`. Keeping the
@@ -506,8 +652,14 @@ enum ReaderSearchFeedbackCopy {
         case .noRelevantHits: return "reader.quickSearch.auto.empty"
         case .searchTimeout: return "reader.quickSearch.auto.feedback.searchTimeout"
         case .searchUnavailable: return "reader.quickSearch.auto.unavailable"
+        case .searchRateLimited: return "reader.quickSearch.auto.feedback.searchRateLimited"
+        case .searchRejected: return "reader.quickSearch.auto.feedback.searchRejected"
+        case .providerQuota: return "reader.quickSearch.auto.feedback.providerQuota"
+        case .partialSources: return "reader.quickSearch.auto.partial"
+        case .searchInterrupted: return "reader.quickSearch.auto.feedback.searchInterrupted"
         case .searchLimit: return "reader.quickSearch.auto.feedback.searchLimit"
         case .dailySearchQuota: return "reader.quickSearch.auto.feedback.searchQuota"
+        case .searchQuotaUnavailable: return "reader.quickSearch.auto.feedback.searchQuotaUnavailable"
         case .noProvider: return "reader.quickSearch.auto.noProviders"
         case .insufficientText: return "reader.quickSearch.auto.noEvidence"
         case .outsideWindow: return "reader.quickSearch.auto.feedback.outsideWindow"
@@ -528,12 +680,24 @@ enum ReaderSearchFeedbackCopy {
         case .summaryConnectionFailed: return "reader.quickSearch.auto.summary.networkFailed"
         case .summaryTimeout: return "reader.quickSearch.auto.summary.timedOut"
         case .summaryFormatInvalid: return "reader.quickSearch.auto.summary.invalidReply"
+        case .summaryRequestRejected: return "reader.quickSearch.auto.feedback.summaryRejected"
+        case .summaryProtocolError: return "reader.quickSearch.auto.feedback.summaryProtocol"
         case .verificationFailed: return "reader.quickSearch.auto.feedback.verificationFailed"
         }
     }
 
-    static func text(for message: ReaderSearchFeedback.Message, language: AppLanguage) -> String {
-        L10n.string(messageKey(for: message), language: language)
+    static func text(
+        for message: ReaderSearchFeedback.Message,
+        input: ReaderSearchFeedback.Input = ReaderSearchFeedback.Input(),
+        language: AppLanguage
+    ) -> String {
+        if message == .summaryProtocolError {
+            let key = input.hasWebRows
+                ? "reader.quickSearch.auto.feedback.summaryProtocolKept"
+                : "reader.quickSearch.auto.feedback.summaryProtocol"
+            return L10n.string(key, language: language)
+        }
+        return L10n.string(messageKey(for: message), language: language)
     }
 
     static func actionTitle(for action: ReaderSearchFeedback.Action, language: AppLanguage) -> String {
@@ -562,7 +726,7 @@ enum ReaderSearchFeedbackCopy {
         case .progress(let progress):
             return progressText(progress, input: input, language: language)
         case .notice(let message, _):
-            return text(for: message, language: language)
+            return text(for: message, input: input, language: language)
         }
     }
 

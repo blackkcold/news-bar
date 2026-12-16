@@ -100,6 +100,22 @@ final class ReaderSearchFeedbackTests: XCTestCase {
         budget.localOnlyReason = .automaticBudgetUnavailable
         XCTAssertEqual(ReaderSearchFeedback.resolve(budget), .notice(.dailySearchQuota, nil))
 
+        var unverifiedQuota = ReaderSearchFeedback.Input()
+        unverifiedQuota.phase = .localOnly
+        unverifiedQuota.localOnlyReason = .automaticQuotaUnavailable
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(unverifiedQuota),
+            .notice(.searchQuotaUnavailable, nil)
+        )
+        XCTAssertEqual(
+            copy(.notice(.searchQuotaUnavailable, nil), input: unverifiedQuota, .zh),
+            "暂时无法核对搜索额度。"
+        )
+        XCTAssertEqual(
+            copy(.notice(.searchQuotaUnavailable, nil), input: unverifiedQuota, .en),
+            "Couldn’t verify the search quota right now."
+        )
+
         var noProviders = ReaderSearchFeedback.Input()
         noProviders.phase = .localOnly
         noProviders.localOnlyReason = .noProviders
@@ -329,12 +345,169 @@ final class ReaderSearchFeedbackTests: XCTestCase {
         XCTAssertEqual(copy(.notice(.dailySearchQuota, nil), input: noHits, .zh), "今日联网搜索额度已用完。")
         XCTAssertEqual(copy(.notice(.dailySearchQuota, nil), input: noHits, .en), "Daily web search limit reached.")
 
+        noHits.notes = [.automaticQuotaUnavailable]
+        XCTAssertEqual(ReaderSearchFeedback.resolve(noHits), .notice(.searchQuotaUnavailable, nil))
+
         var failed = ReaderSearchFeedback.Input()
         failed.phase = .failed
         failed.failureCode = .searchUnavailable
         XCTAssertEqual(ReaderSearchFeedback.resolve(failed), .notice(.searchUnavailable, .searchAgain))
+        failed.providerFailures = [.init(provider: .tavily, reason: .quotaExhausted)]
+        XCTAssertEqual(ReaderSearchFeedback.resolve(failed), .notice(.providerQuota, nil))
+        failed.providerFailures = [.init(provider: .tavily, reason: .rateLimited)]
+        XCTAssertEqual(ReaderSearchFeedback.resolve(failed), .notice(.searchRateLimited, nil))
+        failed.providerFailures = []
+        failed.notes = [.automaticQuotaUnavailable]
+        XCTAssertEqual(ReaderSearchFeedback.resolve(failed), .notice(.searchQuotaUnavailable, nil))
         failed.failureCode = .unexpected
-        XCTAssertEqual(ReaderSearchFeedback.resolve(failed), .notice(.searchUnavailable, .searchAgain))
+        XCTAssertEqual(ReaderSearchFeedback.resolve(failed), .notice(.searchInterrupted, nil))
+    }
+
+    func testGlobalPhaseTimeoutIsNotHiddenByHistoricalProviderFailure() {
+        var input = ReaderSearchFeedback.Input()
+        input.phase = .completed
+        input.reason = .searchTimeout
+        input.notes = [.deadlineReached]
+        input.providerFailures = [.init(provider: .tavily, reason: .rateLimited)]
+        XCTAssertEqual(ReaderSearchFeedback.resolve(input), .notice(.searchTimeout, .searchAgain))
+        input.reason = nil
+        XCTAssertEqual(ReaderSearchFeedback.resolve(input), .notice(.searchTimeout, .searchAgain))
+    }
+
+    func testProviderFailureCategoriesKeepSanitizedReasonAndOnlyRetryTemporaryFailures() {
+        func input(_ failures: [SearchProviderFailure]) -> ReaderSearchFeedback.Input {
+            var value = ReaderSearchFeedback.Input()
+            value.phase = .completed
+            value.providerFailures = failures
+            return value
+        }
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .server(503))])),
+            .notice(.searchUnavailable, .searchAgain)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .transport)])),
+            .notice(.searchUnavailable, .searchAgain)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .timeout)])),
+            .notice(.searchTimeout, .searchAgain)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .rateLimited)])),
+            .notice(.searchRateLimited, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .firecrawl, reason: .coolingDown(until: Date()))])),
+            .notice(.searchRateLimited, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .quotaExhausted)])),
+            .notice(.providerQuota, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .server(422))])),
+            .notice(.searchRejected, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .authRejected)])),
+            .notice(.searchRejected, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .automaticDailyCap)])),
+            .notice(.dailySearchQuota, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .automaticQuotaUnavailable)])),
+            .notice(.searchQuotaUnavailable, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(input([.init(provider: .tavily, reason: .disabled)])),
+            .notice(.noProvider, .settings)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedbackCopy.text(for: .notice(.searchRateLimited, nil), language: .zh),
+            "搜索服务繁忙，请稍后再试。"
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedbackCopy.text(for: .notice(.searchRateLimited, nil), language: .en),
+            "Search service is busy. Try again later."
+        )
+    }
+
+    func testPartialSourceAndProtocolSummaryNeverBecomeWebUnavailable() {
+        var partial = ReaderSearchFeedback.Input()
+        partial.phase = .completed
+        partial.hasWebRows = true
+        partial.providerFailures = [
+            .init(provider: .tavily, reason: .rateLimited),
+        ]
+        XCTAssertEqual(ReaderSearchFeedback.resolve(partial), .notice(.partialSources, nil))
+
+        var protocolFailure = ReaderSearchFeedback.Input()
+        protocolFailure.phase = .completed
+        protocolFailure.hasWebRows = true
+        protocolFailure.outcome = .validation
+        protocolFailure.summaryIssue = .protocolViolation
+        protocolFailure.canRetry = true
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(protocolFailure),
+            .notice(.summaryProtocolError, nil),
+            "protocol delivery failure stops the summary and never offers a retry"
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedbackCopy.text(
+                for: .notice(.summaryProtocolError, nil),
+                input: protocolFailure,
+                language: .zh
+            ),
+            "未能生成 AI 摘要，已保留网页结果。"
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedbackCopy.text(
+                for: .notice(.summaryProtocolError, nil),
+                input: protocolFailure,
+                language: .en
+            ),
+            "Couldn’t generate the AI summary. Web results are kept."
+        )
+        var protocolWithoutRows = protocolFailure
+        protocolWithoutRows.hasWebRows = false
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(protocolWithoutRows),
+            .notice(.summaryProtocolError, nil)
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedbackCopy.text(
+                for: .notice(.summaryProtocolError, nil),
+                input: protocolWithoutRows,
+                language: .zh
+            ),
+            "未能生成 AI 摘要。"
+        )
+        XCTAssertEqual(
+            ReaderSearchFeedbackCopy.text(
+                for: .notice(.summaryProtocolError, nil),
+                input: protocolWithoutRows,
+                language: .en
+            ),
+            "Couldn’t generate the AI summary."
+        )
+
+        var rejected = protocolFailure
+        rejected.summaryIssue = .requestRejected
+        rejected.outcome = .validation
+        rejected.canRetry = true
+        XCTAssertEqual(ReaderSearchFeedback.resolve(rejected), .notice(.summaryRequestRejected, nil))
+
+        var failedProtocol = protocolFailure
+        failedProtocol.phase = .failed
+        failedProtocol.failureCode = .unexpected
+        XCTAssertEqual(
+            ReaderSearchFeedback.resolve(failedProtocol),
+            .notice(.summaryProtocolError, nil),
+            "H2 protocol failure must not report web search as unavailable"
+        )
     }
 
     func testRow11NoUsableBodyIsSpecificAndNeverRetrySummary() {

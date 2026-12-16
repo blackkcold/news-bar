@@ -11,6 +11,7 @@ struct ReaderAutoSearchAggregation: Sendable, Equatable {
     var failures: [SearchProviderFailure]
     var partiallySatisfied: Bool
     var stoppedByAutomaticCap: Bool
+    var stoppedByAutomaticQuotaUnavailable: Bool
     var noProviders: Bool
     var aborted: Bool
     /// True when the absolute 15-second deadline stopped at least one search
@@ -359,6 +360,20 @@ enum ReaderAutoSearchAggregator {
     }
 }
 
+extension ReaderAutoSearchAggregator {
+    /// Maximum time a single source may occupy inside the run deadline. Half
+    /// of the remaining time is left for an independent backup source, capped
+    /// at five seconds so the 20-second manual transport timeout can never
+    /// consume the side window's 15-second run.
+    static let maxSingleSourceTimeout: TimeInterval = 5
+
+    static func perSourceTimeout(remaining: TimeInterval) -> TimeInterval {
+        guard remaining.isFinite, remaining > 0 else { return 0 }
+        let share = remaining / 2
+        return min(remaining, max(0.05, min(maxSingleSourceTimeout, share)))
+    }
+}
+
 /// One bounded search ledger for a run. The initial aggregation and any later
 /// adapter supplement share the same `SearchAttemptTicket`, plan slots, query
 /// list, candidate pool and dispatch count. A supplement never creates a new
@@ -395,6 +410,7 @@ actor ReaderAutoSearchSearchLedger {
     private var failures: [SearchProviderFailure] = []
     private var partiallySatisfied = false
     private var stoppedByAutomaticCap = false
+    private var stoppedByAutomaticQuotaUnavailable = false
     private var noProviders = false
     private var aborted = false
     private var reachedDeadline = false
@@ -404,6 +420,10 @@ actor ReaderAutoSearchSearchLedger {
     private var stopped = false
     private var busy = false
     private var invalidated = false
+    /// Providers proven unavailable during this run (cooldown, rejected key,
+    /// quota, pre-dispatch refusal or a source timeout). Later query variants
+    /// skip them without spending a per-query provider slot.
+    private var unavailableProviders: Set<SearchProviderID> = []
 
     init(
         plan: EvidenceQueryPlan,
@@ -492,6 +512,9 @@ actor ReaderAutoSearchSearchLedger {
                 reachedDeadline = true
                 break
             }
+            if providers.allSatisfy({ unavailableProviders.contains($0) }) {
+                break
+            }
 
             let planned = queue.removeFirst()
             let query = planned.query
@@ -501,6 +524,7 @@ actor ReaderAutoSearchSearchLedger {
 
             var attemptedProviders = 0
             var succeededForQuery = false
+            var providerIndex = 0
             providerLoop: while attemptedProviders < limits.maxProvidersPerQuery {
                 if Task.isCancelled {
                     aborted = true
@@ -532,10 +556,6 @@ actor ReaderAutoSearchSearchLedger {
                 if dispatchCount >= limits.maxSearchDispatches { break }
                 if ticket.remaining <= 0 { break }
 
-                guard attemptedProviders < providers.count else { break }
-                let provider = providers[attemptedProviders]
-                attemptedProviders += 1
-
                 // Once this query has an answer, a second provider is only
                 // worth its dispatch when the merged evidence still has a gap.
                 if succeededForQuery,
@@ -548,6 +568,27 @@ actor ReaderAutoSearchSearchLedger {
                     break
                 }
 
+                // Skip providers already proven unavailable in this run. They
+                // do not consume either of the two real source slots.
+                var nextProvider: SearchProviderID?
+                while providerIndex < providers.count {
+                    let candidate = providers[providerIndex]
+                    providerIndex += 1
+                    if !unavailableProviders.contains(candidate) {
+                        nextProvider = candidate
+                        break
+                    }
+                }
+                guard let provider = nextProvider else { break }
+
+                let dispatchedAt = now()
+                let remaining = deadline.timeIntervalSince(dispatchedAt)
+                guard remaining > 0 else {
+                    reachedDeadline = true
+                    break
+                }
+                let sourceTimeout = ReaderAutoSearchAggregator.perSourceTimeout(remaining: remaining)
+                let callDeadline = min(deadline, dispatchedAt.addingTimeInterval(sourceTimeout))
                 let before = ticket.used
                 let configuration = SearchRouterConfiguration(
                     enabled: [provider],
@@ -557,34 +598,57 @@ actor ReaderAutoSearchSearchLedger {
                     text: query.text,
                     recency: query.recency,
                     language: language.bcp47,
-                    maxResults: limits.maxCandidates
+                    maxResults: limits.maxResultsPerSearch,
+                    timeout: sourceTimeout
                 )
 
-                let call = await ReaderAutoSearchDeadline.run(
-                    deadline: deadline,
-                    now: now
-                ) { [search, ticket] in
-                    do {
-                        return ReaderAutoSearchAggregator.SearchCall.batch(
-                            try await search(searchQuery, configuration, ticket)
-                        )
-                    } catch is CancellationError {
-                        return .cancelled
-                    } catch let error as SearchUnavailableError {
-                        return .unavailable(error.failures)
-                    } catch {
-                        return .failed
+                let call = await ReaderAutoSearchCallBudget.$deadline.withValue(callDeadline) {
+                    await ReaderAutoSearchDeadline.run(
+                        deadline: callDeadline,
+                        now: now
+                    ) { [search, ticket] in
+                        do {
+                            return ReaderAutoSearchAggregator.SearchCall.batch(
+                                try await search(searchQuery, configuration, ticket)
+                            )
+                        } catch is CancellationError {
+                            return .cancelled
+                        } catch let error as SearchUnavailableError {
+                            return .unavailable(error.failures)
+                        } catch {
+                            return .failed
+                        }
                     }
                 }
 
                 switch call {
                 case .deadline:
-                    // The request may or may not have been sent; stop all
-                    // further work and let the session keep what it already has.
-                    dispatchCount += max(0, ticket.used - before)
-                    reachedDeadline = true
-                    stopped = true
-                    break providerLoop
+                    let delta = max(0, ticket.used - before)
+                    dispatchCount += delta
+                    if Task.isCancelled {
+                        aborted = true
+                        break providerLoop
+                    }
+                    if invalidated || !gateAllows(generation) {
+                        markInvalidated()
+                        aborted = true
+                        break providerLoop
+                    }
+                    if now() >= deadline {
+                        reachedDeadline = true
+                        stopped = true
+                        break providerLoop
+                    }
+                    // A single source timed out; its request was cancelled by
+                    // the deadline helper and any late value is ignored. Keep
+                    // the remaining time for another independent provider.
+                    if delta > 0 { attemptedProviders += 1 }
+                    failovers += 1
+                    failures.append(
+                        SearchProviderFailure(provider: provider, reason: .timeout)
+                    )
+                    unavailableProviders.insert(provider)
+                    continue
                 case .cancelled:
                     dispatchCount += max(0, ticket.used - before)
                     aborted = true
@@ -620,10 +684,12 @@ actor ReaderAutoSearchSearchLedger {
                     }
                     switch value {
                     case .batch(let batch):
+                        attemptedProviders += 1
                         dispatchCount += max(0, ticket.used - before)
                         providersAnswered.append(provider)
                         failovers += batch.failovers
                         failures.append(contentsOf: batch.failures)
+                        markUnavailable(batch.failures)
                         anySucceeded = true
                         succeededForQuery = true
                         // Record the raw fact before relevance/dedup filtering.
@@ -639,11 +705,23 @@ actor ReaderAutoSearchSearchLedger {
                             await onUpdate(aggregationSnapshotBatch(isFinal: false))
                         }
                     case .unavailable(let batchFailures):
-                        dispatchCount += max(0, ticket.used - before)
+                        let delta = max(0, ticket.used - before)
+                        dispatchCount += delta
                         failures.append(contentsOf: batchFailures)
                         failovers += 1
+                        // Pre-dispatch refusals (cooling, rejected key, quota,
+                        // disabled) spent no ticket and must not consume one of
+                        // the two real source slots. A cached/answered call or
+                        // one that actually reached the transport does.
+                        if delta > 0 { attemptedProviders += 1 }
+                        markUnavailable(batchFailures)
                         if batchFailures.contains(where: { $0.reason == .automaticDailyCap }) {
                             stoppedByAutomaticCap = true
+                            stopped = true
+                            break providerLoop
+                        }
+                        if batchFailures.contains(where: { $0.reason == .automaticQuotaUnavailable }) {
+                            stoppedByAutomaticQuotaUnavailable = true
                             stopped = true
                             break providerLoop
                         }
@@ -651,15 +729,18 @@ actor ReaderAutoSearchSearchLedger {
                             stopped = true
                             break providerLoop
                         }
-                        // A provider refused or failed; the next one may still
-                        // answer. Nothing collected so far is discarded.
+                        // A provider refused or failed; the next independent
+                        // source may still answer. Nothing collected is lost.
                         continue
                     case .failed:
-                        dispatchCount += max(0, ticket.used - before)
+                        let delta = max(0, ticket.used - before)
+                        dispatchCount += delta
+                        if delta > 0 { attemptedProviders += 1 }
                         failovers += 1
                         failures.append(
                             SearchProviderFailure(provider: provider, reason: .transport)
                         )
+                        unavailableProviders.insert(provider)
                         continue
                     case .cancelled:
                         dispatchCount += max(0, ticket.used - before)
@@ -670,6 +751,7 @@ actor ReaderAutoSearchSearchLedger {
             }
 
             if stopped || aborted { break }
+            if providers.allSatisfy({ unavailableProviders.contains($0) }) { break }
             if dispatchCount >= limits.maxSearchDispatches { break }
             if ticket.remaining <= 0 { break }
             if now() >= deadline {
@@ -710,6 +792,7 @@ actor ReaderAutoSearchSearchLedger {
         partiallySatisfied = pool.count > 0
             && (remainingGap != nil
                 || stoppedByAutomaticCap
+                || stoppedByAutomaticQuotaUnavailable
                 || dispatchCount >= limits.maxSearchDispatches)
         return aggregationSnapshot()
     }
@@ -766,13 +849,22 @@ actor ReaderAutoSearchSearchLedger {
               !stopped else {
             return .denied(.searchBudget)
         }
-        guard providers.contains(provider) else {
+        guard providers.contains(provider),
+              !unavailableProviders.contains(provider) else {
             return .denied(.providerUnavailable)
         }
 
         let slot = queue.remove(at: slotIndex)
         usedQueries.insert(key)
         queries.append(slot.query)
+        let dispatchedAt = now()
+        let remaining = deadline.timeIntervalSince(dispatchedAt)
+        guard remaining > 0 else {
+            reachedDeadline = true
+            return .denied(.deadline)
+        }
+        let sourceTimeout = ReaderAutoSearchAggregator.perSourceTimeout(remaining: remaining)
+        let callDeadline = min(deadline, dispatchedAt.addingTimeInterval(sourceTimeout))
         let before = ticket.used
         let configuration = SearchRouterConfiguration(
             enabled: [provider],
@@ -782,30 +874,41 @@ actor ReaderAutoSearchSearchLedger {
             text: slot.query.text,
             recency: slot.query.recency,
             language: language.bcp47,
-            maxResults: limits.maxCandidates
+            maxResults: limits.maxResultsPerSearch,
+            timeout: sourceTimeout
         )
-        let call = await ReaderAutoSearchDeadline.run(
-            deadline: deadline,
-            now: now
-        ) { [search, ticket] in
-            do {
-                return ReaderAutoSearchAggregator.SearchCall.batch(
-                    try await search(searchQuery, configuration, ticket)
-                )
-            } catch is CancellationError {
-                return .cancelled
-            } catch let error as SearchUnavailableError {
-                return .unavailable(error.failures)
-            } catch {
-                return .failed
+        let call = await ReaderAutoSearchCallBudget.$deadline.withValue(callDeadline) {
+            await ReaderAutoSearchDeadline.run(
+                deadline: callDeadline,
+                now: now
+            ) { [search, ticket] in
+                do {
+                    return ReaderAutoSearchAggregator.SearchCall.batch(
+                        try await search(searchQuery, configuration, ticket)
+                    )
+                } catch is CancellationError {
+                    return .cancelled
+                } catch let error as SearchUnavailableError {
+                    return .unavailable(error.failures)
+                } catch {
+                    return .failed
+                }
             }
         }
 
         switch call {
         case .deadline:
-            dispatchCount += max(0, ticket.used - before)
-            reachedDeadline = true
-            return .denied(.deadline)
+            let delta = max(0, ticket.used - before)
+            dispatchCount += delta
+            if Task.isCancelled || now() >= deadline {
+                reachedDeadline = true
+                return .denied(.deadline)
+            }
+            if delta > 0 { failovers += 1 }
+            let failure = SearchProviderFailure(provider: provider, reason: .timeout)
+            failures.append(failure)
+            unavailableProviders.insert(provider)
+            return .failed(failure)
         case .cancelled:
             dispatchCount += max(0, ticket.used - before)
             if Task.isCancelled {
@@ -844,6 +947,7 @@ actor ReaderAutoSearchSearchLedger {
                 providersAnswered.append(provider)
                 failovers += batch.failovers
                 failures.append(contentsOf: batch.failures)
+                markUnavailable(batch.failures)
                 anySucceeded = true
                 receivedHits = receivedHits || !batch.hits.isEmpty
                 let added = pool.insertReturningAdded(
@@ -870,8 +974,13 @@ actor ReaderAutoSearchSearchLedger {
             case .unavailable(let batchFailures):
                 failovers += 1
                 failures.append(contentsOf: batchFailures)
+                markUnavailable(batchFailures)
                 if batchFailures.contains(where: { $0.reason == .automaticDailyCap }) {
                     stoppedByAutomaticCap = true
+                    stopped = true
+                }
+                if batchFailures.contains(where: { $0.reason == .automaticQuotaUnavailable }) {
+                    stoppedByAutomaticQuotaUnavailable = true
                     stopped = true
                 }
                 if batchFailures.contains(where: { $0.reason == .budgetExhausted }) {
@@ -882,6 +991,7 @@ actor ReaderAutoSearchSearchLedger {
                 failovers += 1
                 let failure = SearchProviderFailure(provider: provider, reason: .transport)
                 failures.append(failure)
+                unavailableProviders.insert(provider)
                 return .failed(failure)
             case .cancelled:
                 if Task.isCancelled {
@@ -890,6 +1000,28 @@ actor ReaderAutoSearchSearchLedger {
                 }
                 return .denied(.cancelled)
             }
+        }
+    }
+
+    // MARK: - Provider availability and time budget
+
+    private static func marksProviderUnavailable(_ reason: SearchFailureReason) -> Bool {
+        switch reason {
+        case .disabled, .missingKey, .authRejected, .forbidden,
+             .rateLimited, .quotaExhausted, .coolingDown,
+             .server, .timeout, .transport, .malformedResponse:
+            return true
+        case .budgetExhausted, .automaticDailyCap, .automaticQuotaUnavailable,
+             .attemptLimit, .emptyQuery, .emptyResults:
+            return false
+        }
+    }
+
+    private func markUnavailable(_ failures: [SearchProviderFailure]) {
+        for failure in failures {
+            guard let provider = failure.provider,
+                  Self.marksProviderUnavailable(failure.reason) else { continue }
+            unavailableProviders.insert(provider)
         }
     }
 
@@ -979,6 +1111,7 @@ actor ReaderAutoSearchSearchLedger {
             failures: Array(failures.prefix(12)),
             partiallySatisfied: partiallySatisfied,
             stoppedByAutomaticCap: stoppedByAutomaticCap,
+            stoppedByAutomaticQuotaUnavailable: stoppedByAutomaticQuotaUnavailable,
             noProviders: noProviders,
             aborted: aborted,
             reachedDeadline: reachedDeadline,

@@ -1,5 +1,12 @@
 import Foundation
 
+/// Per-dispatch automatic budget visible to the production router inside the
+/// deadline race. It lets retries stop before the single-source deadline
+/// without changing manual or research search behavior.
+enum ReaderAutoSearchCallBudget {
+    @TaskLocal static var deadline: Date?
+}
+
 /// Absolute-deadline race that never waits for an uncooperative operation.
 ///
 /// `withThrowingTaskGroup` still awaits its children after cancellation, so a
@@ -96,10 +103,12 @@ enum ReaderAutoSearchDeadline {
             self.tasks = []
             lock.unlock()
 
-            continuation?.resume(returning: outcome)
+            // Cancel the losing work before waking the caller. This closes the
+            // window in which expired work could still prepare a dispatch.
             for task in tasks {
                 task.cancel()
             }
+            continuation?.resume(returning: outcome)
         }
     }
 }

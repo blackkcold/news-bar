@@ -38,10 +38,16 @@ enum SearchHTTP {
         // cannot serve or store a system-cached response.
         outbound.cachePolicy = .reloadIgnoringLocalCacheData
         outbound.httpShouldHandleCookies = false
+        // Manual searches keep the historical 20-second ceiling. Automatic
+        // side-window calls set a smaller per-request timeout on SearchQuery so
+        // one slow source cannot consume the whole run deadline.
+        let requested = outbound.timeoutInterval
+        let timeout = requested > 0 ? min(requested, 20) : 20
+        try Task.checkCancellation()
         return try await PrivateHTTP.data(
             for: outbound,
             maxBytes: PrivateHTTP.defaultMaxBytes,
-            timeout: 20
+            timeout: timeout
         )
     }
 }

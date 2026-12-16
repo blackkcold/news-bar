@@ -91,7 +91,9 @@ enum SearchRunGateDecision: Sendable, Equatable {
 enum SearchQuotaCommitResult: Sendable, Equatable {
     case committed
     case automaticDailyCap
+    case automaticQuotaUnavailable
     case quotaExhausted
+    case sourceTimeout
     case unauthorized
     case cancelled
     case budgetExhausted
@@ -401,17 +403,22 @@ actor SearchQuotaStore {
         keyed: Bool,
         trafficClass: SearchTrafficClass = .manual,
         automaticDailyLimit: Int? = nil,
+        deadline: Date? = nil,
+        now deadlineNow: @escaping @Sendable () -> Date = { Date() },
         gate: @escaping @Sendable () -> SearchRunGateDecision,
         rollback: @escaping @Sendable () -> Void
     ) -> SearchQuotaCommitResult {
+        if let deadline, deadlineNow() >= deadline {
+            return .sourceTimeout
+        }
         let date = now()
         loadIfNeeded()
         retryLedgerIfPossible()
+        if let deadline, deadlineNow() >= deadline {
+            return .sourceTimeout
+        }
         if trafficClass.isAutomatic, ledgerState.blocksAutomaticTraffic {
-            return automaticCommitDenial(
-                trafficClass: trafficClass,
-                automaticDailyLimit: automaticDailyLimit
-            )
+            return .automaticQuotaUnavailable
         }
         rollAutomaticDay(to: date)
         if trafficClass.countsTowardAutomaticSearchCap,
@@ -441,6 +448,9 @@ actor SearchQuotaStore {
         }
         if let perMonth = limit.perMonth, window.monthCount >= perMonth {
             return .quotaExhausted
+        }
+        if let deadline, deadlineNow() >= deadline {
+            return .sourceTimeout
         }
 
         switch gate() {
@@ -472,25 +482,12 @@ actor SearchQuotaStore {
             }
             automaticSearchCount = previousAutomaticSearchCount
             rollback()
-            return automaticCommitDenial(
-                trafficClass: trafficClass,
-                automaticDailyLimit: automaticDailyLimit
-            )
+            return .automaticQuotaUnavailable
         }
         if ledgerState == .ioUnavailable {
             countedWhileReadFailed = true
         }
         return .committed
-    }
-
-    private func automaticCommitDenial(
-        trafficClass: SearchTrafficClass,
-        automaticDailyLimit: Int?
-    ) -> SearchQuotaCommitResult {
-        if trafficClass.countsTowardAutomaticSearchCap, automaticDailyLimit != nil {
-            return .automaticDailyCap
-        }
-        return .quotaExhausted
     }
 
     func automaticSearchUsage(limit: Int) -> AutomaticSearchUsage {

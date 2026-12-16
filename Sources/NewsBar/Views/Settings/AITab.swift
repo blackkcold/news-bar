@@ -16,7 +16,7 @@ struct AITab: View {
 
     @Environment(AppSettings.self) private var settings
 
-    @State private var page: Page
+    @Binding private var page: Page
     @State private var selectedProviderID: String
     @State private var apiKeyInput = ""
     @State private var keyInputContext: AICredentialInputContext?
@@ -50,9 +50,13 @@ struct AITab: View {
     @FocusState private var costFieldFocused: Bool
 
     init(page: Page = .connection) {
+        self.init(pageBinding: .constant(page))
+    }
+
+    init(pageBinding: Binding<Page>) {
         let saved = TestIsolation.defaults.string(forKey: "aiProvider") ?? AIProvider.deepseek.rawValue
         _selectedProviderID = State(initialValue: saved)
-        _page = State(initialValue: page)
+        _page = pageBinding
     }
 
     private func setSelectedProviderID(_ providerID: String) {
