@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "修复侧窗搜索框图标与首字重叠、自动联网搜索来源超时/重试与 400/422 误重试、隔离模式额度拒绝与错误分类，并校准结果标题计数与设置跳转。",
-  "summary_en": "Fixes the reader search field icon/first-character overlap, automatic web search source timeout/retry and 400/422 retry handling, isolated-run quota refusals and failure classification, and aligns result header counts and settings routing.",
-  "validation": "Compile-only verification in this release tree: NewsBarTests target built offline (exit 0); tests were not run, and signing, packaging, appcast/delta generation, publication, device and live checks were not performed."
+  "summary": "修复 AI 摘要内容被本地校验拒绝时误报为网络连接中断并反复提示重试的问题，改为按实际原因保留结果和提示。",
+  "summary_en": "Fixes locally rejected AI summaries being mislabeled as a network connection failure with retry prompts; results and feedback now reflect the actual validation outcome.",
+  "validation": "Candidate verification in this release tree: 9 ReaderSearchHarnessAdapterTests and 413 reader-search filtered tests passed (exit 0); local signed packaging and device checks are separate; not published."
 }
