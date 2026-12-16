@@ -1096,6 +1096,13 @@ struct ReaderAutoSearchService: Sendable {
         )
         emit(.candidates(finalBatch))
 
+        if aggregation.stoppedByAutomaticQuotaUnavailable {
+            diagnostics.add(.automaticQuotaUnavailable)
+            if aggregation.candidates.isEmpty {
+                emit(.ended(.localOnly(.automaticQuotaUnavailable)))
+                return
+            }
+        }
         if aggregation.stoppedByAutomaticCap {
             diagnostics.add(.automaticBudgetUnavailable)
             if aggregation.candidates.isEmpty {
@@ -1124,7 +1131,8 @@ struct ReaderAutoSearchService: Sendable {
             // Zero-candidate causes are known before any read/summary policy
             // decision. A quota refusal is carried by localOnly/diagnostics
             // notes; provider failure stays neutral rather than "no hits".
-            if diagnostics.notes.contains(.automaticBudgetUnavailable) {
+            if diagnostics.notes.contains(.automaticBudgetUnavailable)
+                || diagnostics.notes.contains(.automaticQuotaUnavailable) {
                 diagnostics.reason = nil
             } else if aggregation.reachedDeadline {
                 diagnostics.reason = .searchTimeout
@@ -2040,6 +2048,7 @@ struct ReaderAutoSearchService: Sendable {
         case .notAuthorized: return .notAuthorized
         case .obviouslyLocal: return .localOnly
         case .automaticBudgetUnavailable: return .automaticBudgetUnavailable
+        case .automaticQuotaUnavailable: return .automaticQuotaUnavailable
         case .noProviders: return .noProviders
         }
     }

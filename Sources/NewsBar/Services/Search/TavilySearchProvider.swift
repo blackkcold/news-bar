@@ -29,7 +29,7 @@ struct TavilySearchProvider: SearchProvider {
         } else {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
-        request.timeoutInterval = 20
+        request.timeoutInterval = query.timeout ?? 20
 
         var body: [String: Any] = [
             "query": text,

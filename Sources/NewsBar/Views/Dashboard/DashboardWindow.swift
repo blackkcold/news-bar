@@ -28,6 +28,7 @@ struct DashboardWindow: View {
 
     var onOpenSettings: () -> Void = {}
     var onConfigureAI: (() -> Void)? = nil
+    var onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil
     var onOpenResearchCenter: (String?) -> Void = { _ in }
     var onOpenTransientResearch: (String?, String?) -> Void = { _, _ in }
     var onOpenEventMonitor: () -> Void = {}
@@ -160,6 +161,7 @@ struct DashboardWindow: View {
                     onOpenSettings: openInterestSettings,
                     onOpenResearch: { onOpenTransientResearch($0, $1) },
                     onConfigureAI: onConfigureAI ?? {},
+                    onOpenAISettingsPage: onOpenAISettingsPage,
                     onOpenWorkspaceResult: onOpenWorkspaceResult
                 )
                 .id(tab.id)

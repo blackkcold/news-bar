@@ -117,6 +117,11 @@ struct QuickSearchContent: View {
     let onOpenResult: (URL) -> Void
     let onOpenSource: (URL) -> Void
     let onConfigureAI: () -> Void
+    /// One optional, target-aware settings action for the reader stack:
+    /// `.connection` for model/key, `.features` for side-window consent and
+    /// `.research` for search providers. Falls back to `onConfigureAI` in
+    /// previews/test hosts that only inject the legacy callback.
+    var onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil
     var onOpenWorkspaceResult: (WorkspaceSearchResult) -> Void = { _ in }
     /// Escape at the outermost layer closes the rail. The rail passes its own
     /// close action; the default keeps the standalone preview harmless.
@@ -535,13 +540,14 @@ struct QuickSearchContent: View {
         if autoSearch.isCurrentQuery(trimmedQuery) {
             if autoSearch.phase == .localOnly {
                 switch autoSearch.localOnlyReason {
-                case .automaticBudgetUnavailable, .noProviders:
+                case .automaticBudgetUnavailable, .automaticQuotaUnavailable, .noProviders:
                     return false
                 default:
                     break
                 }
             }
-            if autoSearch.notes.contains(.automaticBudgetUnavailable) {
+            if autoSearch.notes.contains(.automaticBudgetUnavailable)
+                || autoSearch.notes.contains(.automaticQuotaUnavailable) {
                 return false
             }
         }
@@ -606,6 +612,8 @@ struct QuickSearchContent: View {
         input.outcome = autoSearch.summaryOutcome
         input.reason = autoSearch.reason
         input.notes = autoSearch.notes
+        // Provider id + fixed reason only; no query text, URL or raw response.
+        input.providerFailures = autoSearch.failures
         input.canRetry = autoSearch.canRetrySummary
         input.localOnlyReason = autoSearch.localOnlyReason
         input.failureCode = autoSearch.failure?.code
@@ -624,6 +632,9 @@ struct QuickSearchContent: View {
         case "quota": return .quota
         case "dispatch_ceiling": return .dispatchLimit
         case "http_401", "http_403": return .httpRejected
+        case "http_400", "http_404", "http_405", "http_415", "http_422":
+            return .requestRejected
+        case "protocol": return .protocolViolation
         default: return nil
         }
     }
@@ -766,7 +777,7 @@ struct QuickSearchContent: View {
         action: ReaderSearchFeedback.Action?,
         input: ReaderSearchFeedback.Input
     ) -> some View {
-        let text = ReaderSearchFeedbackCopy.text(for: message, language: language)
+        let text = ReaderSearchFeedbackCopy.text(for: message, input: input, language: language)
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(text)
                 .font(.system(size: 12, weight: .regular))
@@ -777,7 +788,7 @@ struct QuickSearchContent: View {
             Spacer(minLength: 0)
             if let action {
                 Button {
-                    handleFeedbackAction(action)
+                    handleFeedbackAction(action, message: message)
                 } label: {
                     Text(ReaderSearchFeedbackCopy.actionTitle(for: action, language: language))
                         .font(.system(size: 12, weight: .medium))
@@ -851,14 +862,34 @@ struct QuickSearchContent: View {
         .accessibilityLabel(ReaderSearchFeedbackCopy.consentTitle(language))
     }
 
-    private func handleFeedbackAction(_ action: ReaderSearchFeedback.Action) {
+    private func openAISettings(_ page: AITab.Page) {
+        if let onOpenAISettingsPage {
+            onOpenAISettingsPage(page)
+        } else {
+            onConfigureAI()
+        }
+    }
+
+    private func handleFeedbackAction(
+        _ action: ReaderSearchFeedback.Action,
+        message: ReaderSearchFeedback.Message? = nil
+    ) {
         switch action {
         case .retrySummary:
             retrySummaryFromUI()
         case .searchAgain:
             submitAutoSearch()
         case .settings:
-            onConfigureAI()
+            // Model/key failures stay on connection; side-window consent is
+            // on features; provider/source settings live on research.
+            switch message {
+            case .noProvider:
+                openAISettings(.research)
+            case .localSearchOnly:
+                openAISettings(.features)
+            default:
+                openAISettings(.connection)
+            }
         }
     }
 
@@ -1303,17 +1334,50 @@ struct QuickSearchContent: View {
             && autoSearch.showsResults(for: trimmedQuery)
             && autoSearch.phase != .localOnly
         let title: String
-        if searchMode {
-            title = L10n.string("reader.quickSearch.section.results", language: language)
+        if rows.primary.isEmpty {
+            // No rows: keep the scope honest. An active web search says
+            // "Search results · 0"; local-only search says "Local results · 0".
+            let key = searchMode
+                ? "reader.quickSearch.section.results"
+                : "reader.quickSearch.section.localResults"
+            title = L10n.string(key, language: language)
         } else {
-            title = L10n.string("reader.quickSearch.section.local", language: language)
+            var hasWeb = false
+            var hasLocal = false
+            for row in rows.primary {
+                switch row.payload {
+                case .web(_, let local):
+                    hasWeb = true
+                    if local != nil { hasLocal = true }
+                case .local:
+                    hasLocal = true
+                case .research:
+                    continue
+                }
+            }
+            let key: String
+            if hasWeb && hasLocal {
+                key = "reader.quickSearch.section.results"
+            } else if hasWeb {
+                key = "reader.quickSearch.section.webResults"
+            } else {
+                key = "reader.quickSearch.section.localResults"
+            }
+            title = L10n.string(key, language: language)
         }
+        // Zero-row titles stay hidden while a local build or a web search is
+        // still loading; real primary rows still show their deduplicated count
+        // and the filter control stays available.
+        let isLoading = !localResultsAreCurrent || autoSearch.isRunning || autoSearch.isRetryingSummary
+        let showsTitle = !rows.primary.isEmpty || !isLoading
         return HStack(spacing: 8) {
-            Text(verbatim: "\(title) · \(rows.primary.count)")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(feedbackMutedColor)
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
+            if showsTitle {
+                Text(verbatim: "\(title) · \(rows.primary.count)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(feedbackMutedColor)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+            }
             Spacer(minLength: 0)
             filterMenu
         }
@@ -2723,6 +2787,12 @@ struct QuickSearchContent: View {
             return autoSearch.failure?.message(language)
                 ?? L10n.string("reader.quickSearch.auto.unavailable", language: language)
         case .completed:
+            if autoSearch.notes.contains(.automaticQuotaUnavailable) {
+                return L10n.string(
+                    "reader.quickSearch.auto.feedback.searchQuotaUnavailable",
+                    language: language
+                )
+            }
             if autoSearch.notes.contains(.searchUnavailable) {
                 return L10n.string("reader.quickSearch.auto.unavailable", language: language)
             }
@@ -2750,9 +2820,10 @@ struct QuickSearchContent: View {
             return true
         case .localOnly:
             switch autoSearch.localOnlyReason {
-            case .offline, .notAuthorized, .automaticBudgetUnavailable, .noProviders:
+            case .offline, .notAuthorized, .noProviders:
                 return true
-            case .obviouslyLocal, .privateContent, .emptyQuery, nil:
+            case .automaticBudgetUnavailable, .automaticQuotaUnavailable,
+                 .obviouslyLocal, .privateContent, .emptyQuery, nil:
                 return false
             }
         case .idle, .running, .cancelled, .invalidated:
@@ -2770,6 +2841,11 @@ struct QuickSearchContent: View {
             return L10n.string("reader.quickSearch.auto.notAuthorized", language: language)
         case .automaticBudgetUnavailable:
             return L10n.string("reader.quickSearch.webBudget", language: language)
+        case .automaticQuotaUnavailable:
+            return L10n.string(
+                "reader.quickSearch.auto.feedback.searchQuotaUnavailable",
+                language: language
+            )
         case .noProviders:
             return L10n.string("reader.quickSearch.auto.noProviders", language: language)
         case .emptyQuery:
@@ -2875,7 +2951,7 @@ struct QuickSearchContent: View {
 
                     if guidance == .settings || guidance == .budget {
                         Button(L10n.string("reader.quickSearch.webSettings", language: language)) {
-                            onConfigureAI()
+                            openAISettings(.research)
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -4438,8 +4514,10 @@ struct QuickSearchContent: View {
             return
         }
         if autoSearch.isCurrentQuery(query),
-           autoSearch.notes.contains(.automaticBudgetUnavailable) {
-            // A spent daily search budget gets an explanation, not a retry loop.
+           (autoSearch.notes.contains(.automaticBudgetUnavailable)
+            || autoSearch.notes.contains(.automaticQuotaUnavailable)) {
+            // A spent or unverifiable automatic search budget gets an
+            // explanation, not a retry loop.
             requestFieldFocus()
             return
         }
@@ -4842,6 +4920,7 @@ private struct QuickSearchInput: NSViewRepresentable {
 
     func makeNSView(context: Context) -> QuickSearchField {
         let field = QuickSearchField()
+        field.installCustomCell()
         reference.field = field
         field.delegate = context.coordinator
         field.placeholderString = placeholder
@@ -5150,16 +5229,175 @@ private struct QuickSearchInput: NSViewRepresentable {
     }
 }
 
+/// Explicit, mutually exclusive native regions inside the borderless search
+/// field: magnifier on the left, editable/placeholder text in the middle and
+/// the AppKit clear button on the right. The same rects feed drawing, title,
+/// field-editor placement and the public `*Bounds` properties, so there is no
+/// second inset and no overlap at the first character or cursor.
+enum QuickSearchFieldLayout {
+    static let leadingInset: CGFloat = 8
+    static let trailingInset: CGFloat = 8
+    static let iconSide: CGFloat = 16
+    static let clearSide: CGFloat = 16
+    static let iconTextGap: CGFloat = 6
+    static let textClearGap: CGFloat = 6
+
+    struct Rects {
+        let icon: NSRect
+        let text: NSRect
+        let clear: NSRect
+    }
+
+    static func rects(forBounds bounds: NSRect) -> Rects {
+        let width = max(0, bounds.width)
+        let height = max(0, bounds.height)
+        let leading = min(leadingInset, width)
+        let trailing = min(trailingInset, width)
+        let icon = min(iconSide, max(0, height), max(0, width - leading))
+        let clear = min(clearSide, max(0, height), max(0, width - trailing))
+        let iconRect = NSRect(
+            x: bounds.minX + leading,
+            y: bounds.midY - icon / 2,
+            width: icon,
+            height: icon
+        )
+        let clearRect = NSRect(
+            x: bounds.maxX - trailing - clear,
+            y: bounds.midY - clear / 2,
+            width: clear,
+            height: clear
+        )
+        let textMinX = min(bounds.maxX, iconRect.maxX + iconTextGap)
+        let textMaxX = max(textMinX, clearRect.minX - textClearGap)
+        let textRect = NSRect(
+            x: textMinX,
+            y: bounds.minY,
+            width: max(0, textMaxX - textMinX),
+            height: height
+        )
+        return Rects(icon: iconRect, text: textRect, clear: clearRect)
+    }
+
+    /// AppKit's field-editor focus clip expands the editor frame by a small
+    /// fixed margin (about 2.5pt horizontally). Keep the editor rect inset
+    /// from the same text lane so the visible clip stays between icon and
+    /// clear button instead of reaching into either control.
+    static let editorFocusInset: CGFloat = 3
+
+    static func editorRect(forBounds bounds: NSRect) -> NSRect {
+        let text = rects(forBounds: bounds).text
+        let dx = min(editorFocusInset, text.width / 2)
+        return text.insetBy(dx: dx, dy: 0)
+    }
+}
+
+/// The three search rectangles drive drawing, hit testing and the public
+/// `*Bounds` properties. AppKit's actual field-editor placement passes the
+/// control's full bounds to the cell's select/edit hooks rather than
+/// consulting `searchTextRect`, so those hooks also place the editor from the
+/// same full-bounds layout exactly once.
+private final class QuickSearchFieldCell: NSSearchFieldCell {
+    override func searchButtonRect(forBounds rect: NSRect) -> NSRect {
+        QuickSearchFieldLayout.rects(forBounds: rect).icon
+    }
+
+    override func searchTextRect(forBounds rect: NSRect) -> NSRect {
+        QuickSearchFieldLayout.rects(forBounds: rect).text
+    }
+
+    override func cancelButtonRect(forBounds rect: NSRect) -> NSRect {
+        QuickSearchFieldLayout.rects(forBounds: rect).clear
+    }
+
+    override func select(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        start selStart: Int,
+        length selLength: Int
+    ) {
+        super.select(
+            withFrame: QuickSearchFieldLayout.editorRect(forBounds: controlView.bounds),
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            start: selStart,
+            length: selLength
+        )
+    }
+
+    override func edit(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        event: NSEvent?
+    ) {
+        super.edit(
+            withFrame: QuickSearchFieldLayout.editorRect(forBounds: controlView.bounds),
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            event: event
+        )
+    }
+}
+
 private final class QuickSearchField: NSSearchField {
     var onCommandReturn: (() -> Void)?
     var onAbortEditing: (() -> Void)?
     var wantsFocus = false
+
+    func installCustomCell() {
+        guard !(cell is QuickSearchFieldCell) else { return }
+        let custom = QuickSearchFieldCell(textCell: stringValue)
+        custom.isEditable = true
+        custom.isSelectable = true
+        custom.isScrollable = true
+        custom.wraps = false
+        custom.usesSingleLineMode = true
+        custom.isBordered = false
+        custom.drawsBackground = false
+        custom.focusRingType = .none
+        cell = custom
+    }
 
     /// The borderless field is laid out as the exact frame SwiftUI assigns.
     /// AppKit's default search-field alignment inset would otherwise expand the
     /// view 2pt past each edge of the rail's 16pt inset.
     override var alignmentRectInsets: NSEdgeInsets {
         NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+
+    /// NSSearchField's public bounds properties do not consult a custom cell on
+    /// every OS release, so return the same single source of truth explicitly.
+    override var searchTextBounds: NSRect {
+        QuickSearchFieldLayout.rects(forBounds: bounds).text
+    }
+
+    override var searchButtonBounds: NSRect {
+        QuickSearchFieldLayout.rects(forBounds: bounds).icon
+    }
+
+    override var cancelButtonBounds: NSRect {
+        QuickSearchFieldLayout.rects(forBounds: bounds).clear
+    }
+
+    /// Clicking the magnifier only focuses the field. It must never submit or
+    /// steal the field editor from an active composition.
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard searchButtonBounds.contains(point) else {
+            super.mouseDown(with: event)
+            return
+        }
+        guard let window else { return }
+        if let editor = currentEditor() {
+            window.makeFirstResponder(editor)
+        } else {
+            window.makeFirstResponder(self)
+        }
     }
 
     override func abortEditing() -> Bool {

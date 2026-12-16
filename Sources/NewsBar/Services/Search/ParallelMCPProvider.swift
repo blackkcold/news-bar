@@ -36,7 +36,8 @@ struct ParallelMCPClient: Sendable {
             arguments: [
                 "objective": objective,
                 "search_queries": [objective],
-            ]
+            ],
+            timeout: query.timeout
         )
         let candidates = Self.searchRows(in: result)
         return candidates.prefix(query.maxResults).enumerated().compactMap { index, row in
@@ -78,10 +79,14 @@ struct ParallelMCPClient: Sendable {
         return String(SecurityPolicies.sanitizeHTMLContent(text).prefix(DepthProfile.maxPageCharacters))
     }
 
-    private func call(tool: String, arguments: [String: Any]) async throws -> [String: Any] {
+    private func call(
+        tool: String,
+        arguments: [String: Any],
+        timeout: TimeInterval? = nil
+    ) async throws -> [String: Any] {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = 25
+        request.timeoutInterval = timeout ?? 25
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("2026-07-28", forHTTPHeaderField: "MCP-Protocol-Version")

@@ -328,6 +328,107 @@ final class ReaderAutoSearchAggregatorTests: XCTestCase {
         XCTAssertEqual(result.candidates.count, 24)
     }
 
+    func testPerRequestResultLimitIsSeparateFromCandidatePool() async {
+        let seenLimit = RALocked(0)
+        let result = await aggregate(
+            plan: raPlan(["iPhone 17 销量"]),
+            intent: raIntent("iPhone 17 销量")
+        ) { query, _, ticket in
+            seenLimit.with { $0 = query.maxResults }
+            _ = ticket.consume()
+            let hits = (1...30).map { raHit($0, domain: "many\($0).example") }
+            return SearchBatch(
+                hits: hits,
+                providers: [.tavily],
+                attempts: 1,
+                failovers: 0,
+                fetchedAt: self.fixedNow
+            )
+        }
+        XCTAssertEqual(ReaderAutoSearchLimits.standard.maxResultsPerSearch, 8)
+        XCTAssertEqual(seenLimit.current, 8, "one provider request asks for 6–8 results, not the whole pool")
+        XCTAssertEqual(result.candidates.count, 24, "the 24-candidate pool remains the hard presentation cap")
+    }
+
+    func testPreDispatchFailuresDoNotSpendProviderSlotsAndParallelMCPTakesOver() async {
+        let calls = RALocked<[String]>([])
+        let result = await aggregate(
+            plan: raPlan(["iPhone 17 销量", "iPhone 17 价格"]),
+            intent: raIntent("iPhone 17 销量"),
+            settings: .init(enabledProviders: [.tavily, .firecrawl, .parallelMCP])
+        ) { _, configuration, ticket in
+            let provider = configuration.enabled.first!
+            calls.with { $0.append(provider.rawValue) }
+            switch provider {
+            case .tavily:
+                throw SearchUnavailableError(failures: [
+                    .init(provider: .tavily, reason: .coolingDown(until: self.fixedNow.addingTimeInterval(60))),
+                ])
+            case .firecrawl:
+                throw SearchUnavailableError(failures: [
+                    .init(provider: .firecrawl, reason: .quotaExhausted),
+                ])
+            case .parallelMCP:
+                _ = ticket.consume()
+                return SearchBatch(
+                    hits: [self.offTopicHit(calls.current.count)],
+                    providers: [.parallelMCP],
+                    attempts: 1,
+                    failovers: 0,
+                    fetchedAt: self.fixedNow
+                )
+            default:
+                throw SearchUnavailableError(failures: [])
+            }
+        }
+        let recorded = calls.current
+        XCTAssertEqual(recorded.filter { $0 == "tavily" }.count, 1)
+        XCTAssertEqual(recorded.filter { $0 == "firecrawl" }.count, 1)
+        XCTAssertEqual(recorded.filter { $0 == "parallelMCP" }.count, 2)
+        XCTAssertEqual(result.dispatchCount, 2)
+        XCTAssertEqual(result.failures.filter { $0.provider == .tavily }.count, 1)
+        XCTAssertEqual(result.failures.filter { $0.provider == .firecrawl }.count, 1)
+    }
+
+    func testSingleSourceTimeoutIsBoundedAndLeavesTimeForBackup() async {
+        let calls = RALocked<[String]>([])
+        let result = await ReaderAutoSearchAggregator.aggregate(
+            plan: raPlan(["iPhone 17 销量"]),
+            intent: raIntent("iPhone 17 销量"),
+            language: .zh,
+            settings: .init(enabledProviders: [.tavily, .firecrawl]),
+            localURLs: [],
+            search: { _, configuration, ticket in
+                let provider = configuration.enabled.first!
+                calls.with { $0.append(provider.rawValue) }
+                if provider == .tavily {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    throw CancellationError()
+                }
+                _ = ticket.consume()
+                return SearchBatch(
+                    hits: [raHit(1, provider: .firecrawl, domain: "firecrawl.example")],
+                    providers: [.firecrawl],
+                    attempts: 1,
+                    failovers: 0,
+                    fetchedAt: self.fixedNow
+                )
+            },
+            ticket: SearchAttemptTicket(limit: 6),
+            limits: .standard,
+            deadline: self.fixedNow.addingTimeInterval(0.6),
+            now: { self.fixedNow },
+            isAllowed: { true },
+            onUpdate: { _ in }
+        )
+        XCTAssertEqual(calls.current, ["tavily", "firecrawl"])
+        XCTAssertEqual(result.candidates.count, 1)
+        XCTAssertEqual(result.dispatchCount, 1)
+        XCTAssertTrue(result.failures.contains { $0.provider == .tavily && $0.reason == .timeout })
+        XCTAssertTrue(result.anySucceeded)
+        XCTAssertFalse(result.reachedDeadline)
+    }
+
     func testComparisonFillsTheMissingSide() async {
         let queries = RALocked<[String]>([])
         let result = await aggregate(
@@ -381,6 +482,21 @@ final class ReaderAutoSearchAggregatorTests: XCTestCase {
         XCTAssertTrue(result.stoppedByAutomaticCap)
         XCTAssertTrue(result.candidates.isEmpty)
         XCTAssertEqual(result.dispatchCount, 1)
+    }
+
+    func testUnverifiableAutomaticQuotaStopsWithoutBecomingDailyCap() async {
+        let result = await aggregate(
+            plan: raPlan(["iPhone 17 销量"]),
+            intent: raIntent("iPhone 17 销量")
+        ) { _, _, _ in
+            throw SearchUnavailableError(failures: [
+                SearchProviderFailure(provider: nil, reason: .automaticQuotaUnavailable),
+            ])
+        }
+        XCTAssertTrue(result.stoppedByAutomaticQuotaUnavailable)
+        XCTAssertFalse(result.stoppedByAutomaticCap)
+        XCTAssertTrue(result.candidates.isEmpty)
+        XCTAssertEqual(result.dispatchCount, 0)
     }
 }
 

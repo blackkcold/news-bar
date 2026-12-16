@@ -12,6 +12,10 @@ struct ReaderAutoSearchLimits: Sendable, Equatable {
     var maxQueries: Int = 3
     /// HTTP dispatches shared by all queries and all provider retries.
     var maxSearchDispatches: Int = 6
+    /// Results requested from one provider call. Kept separate from the
+    /// 24-candidate pool so a single request does not ask providers for the
+    /// whole pool while later variants still have room to supplement it.
+    var maxResultsPerSearch: Int = 8
     /// Distinct canonical URLs kept for presentation and page reading.
     var maxCandidates: Int = 24
     /// A single query may try two independent providers, never more.
@@ -44,6 +48,7 @@ struct ReaderAutoSearchLimits: Sendable, Equatable {
         var copy = self
         copy.maxQueries = max(0, min(maxQueries, 3))
         copy.maxSearchDispatches = max(0, min(maxSearchDispatches, 6))
+        copy.maxResultsPerSearch = max(1, min(maxResultsPerSearch, 8))
         copy.maxCandidates = max(0, min(maxCandidates, 24))
         copy.maxProvidersPerQuery = max(1, min(maxProvidersPerQuery, 2))
         copy.targetReadPages = max(0, min(targetReadPages, 3))
@@ -177,6 +182,7 @@ enum ReaderAutoSearchLocalOnlyReason: String, Sendable, Equatable, CaseIterable 
     case notAuthorized
     case obviouslyLocal
     case automaticBudgetUnavailable
+    case automaticQuotaUnavailable
     case noProviders
 }
 
@@ -243,6 +249,7 @@ enum ReaderAutoSearchNote: String, Sendable, Equatable, CaseIterable {
     case offline
     case notAuthorized
     case automaticBudgetUnavailable
+    case automaticQuotaUnavailable
     case noProviders
     case searchUnavailable
     case noResults

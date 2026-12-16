@@ -59,6 +59,7 @@ struct NewsReaderView: View {
     var onOpenSettings: () -> Void = {}
     var onOpenResearch: (String, String?) -> Void = { _, _ in }
     var onConfigureAI: () -> Void = {}
+    var onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil
     var onOpenWorkspaceResult: (WorkspaceSearchResult) -> Void = { _ in }
 
     init(
@@ -69,6 +70,7 @@ struct NewsReaderView: View {
         onOpenSettings: @escaping () -> Void = {},
         onOpenResearch: @escaping (String, String?) -> Void = { _, _ in },
         onConfigureAI: @escaping () -> Void = {},
+        onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil,
         onOpenWorkspaceResult: @escaping (WorkspaceSearchResult) -> Void = { _ in }
     ) {
         self.model = model
@@ -78,6 +80,7 @@ struct NewsReaderView: View {
         self.onOpenSettings = onOpenSettings
         self.onOpenResearch = onOpenResearch
         self.onConfigureAI = onConfigureAI
+        self.onOpenAISettingsPage = onOpenAISettingsPage
         self.onOpenWorkspaceResult = onOpenWorkspaceResult
     }
 
@@ -91,6 +94,7 @@ struct NewsReaderView: View {
             onOpenSettings: onOpenSettings,
             onOpenResearch: onOpenResearch,
             onConfigureAI: onConfigureAI,
+            onOpenAISettingsPage: onOpenAISettingsPage,
             onOpenWorkspaceResult: onOpenWorkspaceResult
         )
             .task {
@@ -117,6 +121,7 @@ struct ReaderContentView: View {
     var onOpenSettings: () -> Void = {}
     var onOpenResearch: (String, String?) -> Void = { _, _ in }
     var onConfigureAI: () -> Void = {}
+    var onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil
     var onOpenWorkspaceResult: (WorkspaceSearchResult) -> Void = { _ in }
     @State private var lastFeedback: UUID?
     @State private var feedbackMessage: String?
@@ -196,6 +201,7 @@ struct ReaderContentView: View {
         onOpenSettings: @escaping () -> Void = {},
         onOpenResearch: @escaping (String, String?) -> Void = { _, _ in },
         onConfigureAI: @escaping () -> Void = {},
+        onOpenAISettingsPage: ((AITab.Page) -> Void)? = nil,
         onOpenWorkspaceResult: @escaping (WorkspaceSearchResult) -> Void = { _ in },
         initialAuxiliaryTab: ReaderAuxiliaryTab? = nil
     ) {
@@ -207,6 +213,7 @@ struct ReaderContentView: View {
         self.onOpenSettings = onOpenSettings
         self.onOpenResearch = onOpenResearch
         self.onConfigureAI = onConfigureAI
+        self.onOpenAISettingsPage = onOpenAISettingsPage
         self.onOpenWorkspaceResult = onOpenWorkspaceResult
         _auxiliary = State(initialValue: ReaderAuxiliaryModel(initialTab: initialAuxiliaryTab))
     }
@@ -260,6 +267,12 @@ struct ReaderContentView: View {
             onConfigureAI: {
                 closeAuxiliary()
                 onConfigureAI()
+            },
+            onOpenAISettingsPage: onOpenAISettingsPage.map { open in
+                { page in
+                    closeAuxiliary()
+                    open(page)
+                }
             },
             onOpenWorkspaceResult: { result in
                 onOpenWorkspaceResult(result)

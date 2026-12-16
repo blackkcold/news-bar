@@ -156,12 +156,23 @@ struct SearchQuery: Sendable, Equatable {
     let recency: SearchRecency
     let language: String?
     let maxResults: Int
+    /// Optional per-request transport timeout. Automatic side-window searches
+    /// bound a single source to the remaining run budget instead of the manual
+    /// 20-second default.
+    let timeout: TimeInterval?
 
-    init(text: String, recency: SearchRecency = .month, language: String? = nil, maxResults: Int = 6) {
+    init(
+        text: String,
+        recency: SearchRecency = .month,
+        language: String? = nil,
+        maxResults: Int = 6,
+        timeout: TimeInterval? = nil
+    ) {
         self.text = text
         self.recency = recency
         self.language = language
         self.maxResults = max(1, maxResults)
+        self.timeout = timeout.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 }
 
@@ -273,6 +284,9 @@ enum SearchFailureReason: Sendable, Equatable {
     case coolingDown(until: Date)
     case budgetExhausted
     case automaticDailyCap
+    /// The durable automatic quota ledger could not be read or written, so
+    /// the allowance cannot be verified. Keep distinct from a real daily cap.
+    case automaticQuotaUnavailable
     case attemptLimit
     case server(Int)
     case timeout
@@ -299,6 +313,7 @@ struct SearchProviderFailure: Sendable, Equatable {
         case .coolingDown: return "\(name): cooling down"
         case .budgetExhausted: return "HTTP budget exhausted"
         case .automaticDailyCap: return "Automatic daily search request cap reached"
+        case .automaticQuotaUnavailable: return "Automatic search quota could not be verified"
         case .attemptLimit: return "Per-query provider attempt limit reached"
         case .server(let status): return "\(name): HTTP \(status)"
         case .timeout: return "\(name): timeout"

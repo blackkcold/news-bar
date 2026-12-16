@@ -272,6 +272,92 @@ final class SearchFailoverTests: XCTestCase {
         XCTAssertEqual(tavily.callCount, 2)
     }
 
+    func testServerFailureRetryIsBoundedToOnce() async throws {
+        let tavily = ScriptedSearchProvider(
+            id: .tavily,
+            requiresKey: true,
+            script: [
+                .failure(.server(503)),
+                .failure(.server(503)),
+                .success([hit("https://www.reuters.com/never")]),
+            ]
+        )
+        let router = SearchRouter(
+            providers: [tavily],
+            cache: cache,
+            now: { [clock] in clock?.now ?? Date() }
+        )
+        do {
+            _ = try await router.search(
+                query("bounded 5xx"),
+                configuration: SearchRouterConfiguration(enabled: [.tavily], keys: [.tavily: "tavily-key"]),
+                useCache: false
+            )
+            XCTFail("expected unavailable")
+        } catch let error as SearchUnavailableError {
+            XCTAssertTrue(error.failures.contains { $0.reason == .server(503) })
+        }
+        XCTAssertEqual(tavily.callCount, 2, "a persistent 5xx gets one retry, not an unbounded loop")
+    }
+
+    func testNonTransientHTTPRejectionsAreNotRetried() async throws {
+        for status in [400, 422, 302] {
+            let provider = ScriptedSearchProvider(
+                id: .tavily,
+                requiresKey: true,
+                script: [
+                    .failure(.server(status)),
+                    .success([hit("https://www.reuters.com/never")]),
+                ]
+            )
+            let router = SearchRouter(
+                providers: [provider],
+                cache: cache,
+                now: { [clock] in clock?.now ?? Date() }
+            )
+            do {
+                _ = try await router.search(
+                    query("non-transient \(status)"),
+                    configuration: SearchRouterConfiguration(enabled: [.tavily], keys: [.tavily: "tavily-key"]),
+                    useCache: false
+                )
+                XCTFail("expected unavailable for HTTP \(status)")
+            } catch let error as SearchUnavailableError {
+                XCTAssertTrue(error.failures.contains { $0.reason == .server(status) })
+            }
+            XCTAssertEqual(provider.callCount, 1, "HTTP \(status) must not be retried")
+        }
+    }
+
+    func testRetryStopsWhenDeadlineHasNoRoom() async throws {
+        let provider = ScriptedSearchProvider(
+            id: .tavily,
+            requiresKey: true,
+            script: [
+                .failure(.server(503)),
+                .success([hit("https://www.reuters.com/never")]),
+            ]
+        )
+        let router = SearchRouter(
+            providers: [provider],
+            cache: cache,
+            now: { [clock] in clock?.now ?? Date() }
+        )
+        let deadline = clock.now.addingTimeInterval(0.1)
+        do {
+            _ = try await router.search(
+                query("deadline retry"),
+                configuration: SearchRouterConfiguration(enabled: [.tavily], keys: [.tavily: "tavily-key"]),
+                useCache: false,
+                deadline: deadline
+            )
+            XCTFail("expected unavailable without retry")
+        } catch let error as SearchUnavailableError {
+            XCTAssertTrue(error.failures.contains { $0.reason == .server(503) })
+        }
+        XCTAssertEqual(provider.callCount, 1, "no time remains for a second request")
+    }
+
     func testUnauthorizedMarksKeyInvalidUntilKeyChanges() async throws {
         let tavily = ScriptedSearchProvider(
             id: .tavily,

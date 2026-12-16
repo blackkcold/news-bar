@@ -293,6 +293,170 @@ final class QuickSearchInputInteractionTests: XCTestCase {
         }
     }
 
+    // MARK: - Native text / icon / clear regions
+
+    /// The native cell draws the magnifier and clear button and places the
+    /// field editor from the same three rectangles. Short committed text,
+    /// the first-character caret, marked IME text, long horizontal scrolling
+    /// and the blurred field must all stay between the icon and clear button.
+    func testNativeSearchRegionsKeepFirstCharacterCursorMarkedTextAndBlurSeparated() throws {
+        for railWidth in [CGFloat(340), CGFloat(360)] {
+            let harness = try XCTUnwrap(makeHarness(railWidth: railWidth))
+            let field = try focus(harness)
+            let cell = try XCTUnwrap(field.cell as? NSSearchFieldCell)
+            let bounds = field.bounds
+            let icon = field.searchButtonBounds
+            let text = field.searchTextBounds
+            let clear = field.cancelButtonBounds
+
+            XCTAssertEqual(cell.searchButtonRect(forBounds: bounds), icon, "\(railWidth)")
+            XCTAssertEqual(cell.searchTextRect(forBounds: bounds), text, "\(railWidth)")
+            XCTAssertEqual(cell.cancelButtonRect(forBounds: bounds), clear, "\(railWidth)")
+
+            let leadingInset = icon.minX - bounds.minX
+            XCTAssertGreaterThanOrEqual(leadingInset, 6.0, "\(railWidth)")
+            XCTAssertLessThanOrEqual(leadingInset, 8.0, "\(railWidth)")
+            XCTAssertGreaterThanOrEqual(text.minX, icon.maxX + 5.0, "\(railWidth)")
+            XCTAssertGreaterThanOrEqual(clear.minX - text.maxX, 5.0, "\(railWidth)")
+            XCTAssertGreaterThan(text.width, 150, "\(railWidth)")
+            XCTAssertLessThanOrEqual(clear.maxX, bounds.maxX + 0.01, "\(railWidth)")
+
+            // Empty/resting placeholder uses the same protected text lane.
+            XCTAssertEqual(field.searchTextBounds, text, "\(railWidth)")
+            XCTAssertTrue(field.stringValue.isEmpty, "\(railWidth)")
+            XCTAssertFalse((field.placeholderString ?? "").isEmpty, "\(railWidth)")
+
+            let initialEditor = try self.editor(of: field)
+            initialEditor.insertText("apple 智能", replacementRange: NSRange(location: NSNotFound, length: 0))
+            pump(0.2)
+            let activeEditor = try self.editor(of: field)
+            XCTAssertEqual(activeEditor.string, "apple 智能", "\(railWidth)")
+            let fieldTextRect = hostRect(text, from: field, in: harness.host)
+            let fieldIconRect = hostRect(icon, from: field, in: harness.host)
+            let fieldClearRect = hostRect(clear, from: field, in: harness.host)
+
+            func rangeRect(_ range: NSRange) -> NSRect {
+                let screen = activeEditor.firstRect(
+                    forCharacterRange: range,
+                    actualRange: nil
+                )
+                return harness.host.convert(
+                    harness.window.convertFromScreen(screen),
+                    from: nil
+                )
+            }
+
+            let visibleRect = hostRect(
+                activeEditor.visibleRect,
+                from: activeEditor,
+                in: harness.host
+            )
+            XCTAssertGreaterThanOrEqual(visibleRect.minX, fieldTextRect.minX - 1.0, "\(railWidth)")
+            XCTAssertLessThanOrEqual(visibleRect.maxX, fieldClearRect.minX + 1.0, "\(railWidth)")
+            XCTAssertGreaterThanOrEqual(visibleRect.minX, fieldIconRect.maxX + 1.0, "\(railWidth)")
+            XCTAssertLessThanOrEqual(visibleRect.maxX, fieldClearRect.minX - 1.0, "\(railWidth)")
+
+            activeEditor.setSelectedRange(NSRange(location: 0, length: 0))
+            pump(0.05)
+            let firstCharHost = rangeRect(NSRange(location: 0, length: 1))
+            XCTAssertGreaterThanOrEqual(firstCharHost.minX, fieldIconRect.maxX + 4.0, "\(railWidth) first char")
+            XCTAssertLessThanOrEqual(firstCharHost.maxX, fieldClearRect.minX - 4.0, "\(railWidth) first char")
+            let firstCaretHost = rangeRect(NSRange(location: 0, length: 0))
+            XCTAssertGreaterThanOrEqual(firstCaretHost.minX, fieldIconRect.maxX + 4.0, "\(railWidth) first caret")
+            XCTAssertLessThanOrEqual(firstCaretHost.minX, fieldClearRect.minX - 4.0, "\(railWidth) first caret")
+
+            activeEditor.setMarkedText(
+                "pingguo",
+                selectedRange: NSRange(location: 7, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+            pump(0.1)
+            XCTAssertTrue(activeEditor.hasMarkedText(), "\(railWidth)")
+            XCTAssertEqual(field.searchTextBounds, text, "\(railWidth)")
+            let markedRange = activeEditor.markedRange()
+            XCTAssertGreaterThan(markedRange.length, 0, "\(railWidth) marked range")
+            let markedRect = rangeRect(markedRange)
+            XCTAssertGreaterThanOrEqual(markedRect.minX, fieldIconRect.maxX + 4.0, "\(railWidth) marked")
+            XCTAssertLessThanOrEqual(markedRect.maxX, fieldClearRect.minX - 4.0, "\(railWidth) marked")
+            let markedVisible = hostRect(
+                activeEditor.visibleRect,
+                from: activeEditor,
+                in: harness.host
+            )
+            XCTAssertGreaterThanOrEqual(markedVisible.minX, fieldIconRect.maxX + 1.0, "\(railWidth)")
+            XCTAssertLessThanOrEqual(markedVisible.maxX, fieldClearRect.minX - 1.0, "\(railWidth)")
+            XCTAssertNotEqual(harness.model.query, "pingguo", "\(railWidth)")
+
+            activeEditor.insertText("苹果", replacementRange: NSRange(location: NSNotFound, length: 0))
+            pump(0.2)
+            XCTAssertFalse(activeEditor.hasMarkedText(), "\(railWidth)")
+
+            let long = "apple 智能 " + String(repeating: "长文本滚动 ", count: 40)
+            activeEditor.insertText(long, replacementRange: NSRange(location: NSNotFound, length: 0))
+            pump(0.2)
+            let utf16Length = (activeEditor.string as NSString).length
+            activeEditor.setSelectedRange(NSRange(location: utf16Length, length: 0))
+            activeEditor.scrollRangeToVisible(NSRange(location: utf16Length, length: 0))
+            pump(0.1)
+            let scrolledVisible = hostRect(
+                activeEditor.visibleRect,
+                from: activeEditor,
+                in: harness.host
+            )
+            XCTAssertGreaterThanOrEqual(scrolledVisible.minX, fieldTextRect.minX - 1.0, "\(railWidth)")
+            XCTAssertLessThanOrEqual(scrolledVisible.maxX, fieldClearRect.minX + 1.0, "\(railWidth)")
+            let lastChar = rangeRect(NSRange(location: max(0, utf16Length - 1), length: 1))
+            XCTAssertGreaterThanOrEqual(lastChar.minX, fieldIconRect.maxX + 4.0, "\(railWidth) last char")
+            XCTAssertLessThanOrEqual(lastChar.maxX, fieldClearRect.minX - 4.0, "\(railWidth) last char")
+            XCTAssertEqual(field.searchTextBounds, text, "\(railWidth)")
+
+            harness.window.makeFirstResponder(nil)
+            pump(0.2)
+            XCTAssertEqual(field.searchTextBounds, text, "\(railWidth) blurred")
+            XCTAssertEqual(field.searchButtonBounds, icon, "\(railWidth) blurred")
+            XCTAssertEqual(field.cancelButtonBounds, clear, "\(railWidth) blurred")
+            XCTAssertFalse(field.stringValue.isEmpty, "\(railWidth) blurred")
+        }
+    }
+
+    func testClickingMagnifierOnlyFocusesWithoutSubmitting() throws {
+        let harness = try XCTUnwrap(makeHarness())
+        let field = try focus(harness)
+        let editor = try self.editor(of: field)
+        editor.insertText("apple", replacementRange: NSRange(location: NSNotFound, length: 0))
+        pump(0.2)
+        harness.window.makeFirstResponder(nil)
+        pump(0.1)
+
+        let iconCenter = field.convert(
+            NSPoint(
+                x: field.searchButtonBounds.midX,
+                y: field.searchButtonBounds.midY
+            ),
+            to: nil
+        )
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: iconCenter,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: harness.window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        field.mouseDown(with: event)
+        pump(0.2)
+
+        XCTAssertTrue(
+            harness.window.firstResponder === field.currentEditor()
+                || harness.window.firstResponder === field,
+            "clicking the magnifier must focus the field"
+        )
+        XCTAssertEqual(harness.model.query, "apple", "focusing must not clear or submit the query")
+    }
+
     // MARK: - Keyboard commands
 
     func testEscapeClearsTheQueryThroughTheFieldEditor() throws {

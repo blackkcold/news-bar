@@ -54,6 +54,10 @@ final class ReaderAutoSearchSessionModel {
     private(set) var intent: ReaderAutoSearchIntent?
     private(set) var localOnlyReason: ReaderAutoSearchLocalOnlyReason?
     private(set) var searchedWeb = false
+    /// Typed H2 delivery/protocol failure for this session only. Never
+    /// persisted or shown raw to the user; cleared on reset/revocation/new
+    /// submission.
+    private(set) var deliveryError: ReaderSearchDeliveryError?
     private(set) var candidatesAreFinal = false
     private(set) var summaryPossible = false
     private(set) var needsConsent = false
@@ -480,6 +484,7 @@ final class ReaderAutoSearchSessionModel {
         summaryFailure = nil
         deliveryStage = nil
         verifiedPoints = []
+        deliveryError = nil
         revision &+= 1
     }
 
@@ -900,7 +905,6 @@ final class ReaderAutoSearchSessionModel {
     }
 
     private func terminateForProtocolError(_ error: ReaderSearchDeliveryError) {
-        _ = error
         task?.cancel()
         task = nil
         generation &+= 1
@@ -917,11 +921,18 @@ final class ReaderAutoSearchSessionModel {
         summaryEvidence = nil
         readingProgress = nil
         isRetryingSummary = false
-        summaryOutcome = .notAttempted
-        summaryFailure = nil
+        // A protocol/delivery failure stops only the summary. Keep the real
+        // failure category in memory and keep the web candidates/pages that
+        // were already valid; feedback must not misreport the web search.
+        summaryOutcome = .validation
+        summaryFailure = ReaderAutoSearchSummaryFailure(
+            outcome: .validation,
+            code: "protocol"
+        )
         reason = nil
         deliveryEvidenceSeen = false
         deliveryFrozen = false
+        deliveryError = error
         failure = ReaderAutoSearchFailure(.unexpected)
         phase = .failed
         stage = .completed
@@ -1141,6 +1152,7 @@ final class ReaderAutoSearchSessionModel {
         stage = .idle
         candidatesAreFinal = true
         searchedWeb = false
+        deliveryError = nil
         readingProgress = nil
         failure = nil
         reason = nil
@@ -1188,6 +1200,7 @@ final class ReaderAutoSearchSessionModel {
         intent = nil
         localOnlyReason = nil
         searchedWeb = false
+        deliveryError = nil
         candidatesAreFinal = false
         summaryPossible = false
         failure = nil
@@ -1215,6 +1228,7 @@ final class ReaderAutoSearchSessionModel {
         case .notAuthorized: return .notAuthorized
         case .obviouslyLocal: return .localOnly
         case .automaticBudgetUnavailable: return .automaticBudgetUnavailable
+        case .automaticQuotaUnavailable: return .automaticQuotaUnavailable
         case .noProviders: return .noProviders
         }
     }
