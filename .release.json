@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "修复 AI 摘要内容被本地校验拒绝时误报为网络连接中断并反复提示重试的问题，改为按实际原因保留结果和提示。",
-  "summary_en": "Fixes locally rejected AI summaries being mislabeled as a network connection failure with retry prompts; results and feedback now reflect the actual validation outcome.",
-  "validation": "Candidate verification in this release tree: 9 ReaderSearchHarnessAdapterTests and 413 reader-search filtered tests passed (exit 0); local signed packaging and device checks are separate; not published."
+  "summary": "AI 摘要升级为轻量深研：默认先解释再补充可核验的扩展信息，预规划扩展搜索并保留一次受限补搜；修复搜索后布局卡死与摘要静默消失。",
+  "summary_en": "Upgrades the AI summary to lightweight research with explanation plus verifiable extension, a preplanned expansion search and one bounded follow-up search; fixes a layout hang after search and silently hidden summary feedback.",
+  "validation": "Full swift test with published AI Core v1.3.0 dependency: 2791 tests passed, 6 skipped, 0 failures. Signed packaging, appcast/delta, PR checks and installed-app verification are executed separately in this release run; live model/search provider quality is not asserted by offline tests."
 }
