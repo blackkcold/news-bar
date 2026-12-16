@@ -1,0 +1,1153 @@
+import AppKit
+import Darwin
+import SwiftUI
+import XCTest
+@testable import NewsBar
+
+private final class StabilityLockedInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+    private var highest: Int
+
+    init(_ value: Int = 0) {
+        self.value = value
+        self.highest = value
+    }
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        highest = max(highest, value)
+        return value
+    }
+
+    @discardableResult
+    func decrement() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value -= 1
+        return value
+    }
+
+    var current: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    var peak: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return highest
+    }
+}
+
+@MainActor
+private final class StabilityNetworkSource: ReaderAutoSearchNetworkSource {
+    var isOnline: Bool
+    private(set) var generation = 0
+    private(set) var activeObservers = 0
+    private(set) var peakObservers = 0
+    private var observers: [UUID: @MainActor () -> Void] = [:]
+
+    init(isOnline: Bool = true) {
+        self.isOnline = isOnline
+    }
+
+    func setOnline(_ online: Bool) {
+        guard isOnline != online else { return }
+        isOnline = online
+        generation &+= 1
+        for handler in Array(observers.values) { handler() }
+    }
+
+    func observe(_ handler: @escaping @MainActor () -> Void) -> ReaderAutoSearchNetworkObservation {
+        let id = UUID()
+        observers[id] = handler
+        activeObservers = observers.count
+        peakObservers = max(peakObservers, activeObservers)
+        return ReaderAutoSearchNetworkObservation(readerAutoSearchMainActorClosure { [weak self] in
+            self?.observers.removeValue(forKey: id)
+            self?.activeObservers = self?.observers.count ?? 0
+        })
+    }
+}
+
+private final class StabilitySettingsBox: @unchecked Sendable {
+    let value: AppSettings
+    init(_ value: AppSettings) { self.value = value }
+}
+
+private struct NativeTextLineLayout: Sendable {
+    let baselineOrigin: CGPoint
+    let typographicBounds: CGRect
+    let characterCount: Int
+    let runBounds: [CGRect]
+}
+
+private struct NativeTextLayout: Sendable {
+    let anchorOrigin: CGPoint
+    let characterCount: Int
+    let isTruncated: Bool
+    let lines: [NativeTextLineLayout]
+
+    var bounds: CGRect {
+        let rects = lines.map { line -> CGRect in
+            CGRect(
+                x: anchorOrigin.x + line.typographicBounds.minX,
+                y: anchorOrigin.y + line.typographicBounds.minY,
+                width: line.typographicBounds.width,
+                height: line.typographicBounds.height
+            )
+        }
+        guard let first = rects.first else { return .zero }
+        return rects.dropFirst().reduce(first) { $0.union($1) }
+    }
+}
+
+private struct SuccessLayoutFixture: Sendable {
+    let language: AppLanguage
+    let query: String
+    let quote: String
+    let title1: String
+    let title2: String
+    let snippet: String
+    let sharedPrefix: String
+    let filler: String
+
+    static func make(_ language: AppLanguage) -> SuccessLayoutFixture {
+        if language == .zh {
+            return SuccessLayoutFixture(
+                language: language,
+                query: "苹果 AI 语音功能延期",
+                quote: "苹果 AI 语音功能延期，是因为多语言识别测试还没完成，研发团队仍在补充离线语料和噪声样本。",
+                title1: "苹果 AI 语音功能延期公告：多语言识别测试尚未完成，团队正补充离线语料与噪声样本",
+                title2: "苹果 AI 语音功能延期后的说明：语音入口继续灰度测试，文字工具仍按原计划开放并保留现有功能与入口",
+                snippet: "苹果 AI 语音功能延期 数据",
+                sharedPrefix: "苹果 AI 语音功能延期",
+                filler: " 附：本文档索引列出公开资料的编排、栏目和版本记录，与上述事项无关。"
+            )
+        }
+        return SuccessLayoutFixture(
+            language: language,
+            query: "Apple AI voice feature delay",
+            quote: "Apple AI voice feature delay continues because multilingual recognition tests remain unfinished.",
+            title1: "Apple AI voice feature delay update: testing team publishes new schedule",
+            title2: "Apple AI voice feature delay update: speech input stays in limited testing",
+            snippet: "Apple AI voice feature delay data",
+            sharedPrefix: "Apple AI voice feature delay",
+            filler: " Appendix: the document index lists public filing categories, archive dates and revision notes unrelated to the statement above. "
+        )
+    }
+
+    func body(for hit: SearchHit) -> String {
+        let suffix = hit.url.contains("/1") ? "" : (language == .zh ? " 补充页说明。" : " Additional page notes.")
+        var text = quote + suffix + filler
+        while text.count < 600 { text += filler }
+        return text
+    }
+}
+
+private final class NativeLayoutBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var layouts: [NativeTextLayout] = []
+
+    func store(_ value: [NativeTextLayout]) {
+        lock.lock()
+        layouts = value
+        lock.unlock()
+    }
+
+    var current: [NativeTextLayout] {
+        lock.lock()
+        defer { lock.unlock() }
+        return layouts
+    }
+}
+
+private struct NativeTextLayoutReader<Content: View>: View {
+    let content: Content
+    let box: NativeLayoutBox
+
+    var body: some View {
+        GeometryReader { proxy in
+            content
+                .onPreferenceChange(Text.LayoutKey.self) { anchoredLayouts in
+                    let records = anchoredLayouts.map { anchored -> NativeTextLayout in
+                        let anchorOrigin = proxy[anchored.origin]
+                        var lines: [NativeTextLineLayout] = []
+                        for line in anchored.layout {
+                            var characterCount = 0
+                            var runBounds: [CGRect] = []
+                            for run in line {
+                                characterCount += run.characterIndices.count
+                                runBounds.append(run.typographicBounds.rect)
+                            }
+                            lines.append(NativeTextLineLayout(
+                                baselineOrigin: line.origin,
+                                typographicBounds: line.typographicBounds.rect,
+                                characterCount: characterCount,
+                                runBounds: runBounds
+                            ))
+                        }
+                        return NativeTextLayout(
+                            anchorOrigin: anchorOrigin,
+                            characterCount: lines.reduce(0) { $0 + $1.characterCount },
+                            isTruncated: anchored.layout.isTruncated,
+                            lines: lines
+                        )
+                    }
+                    box.store(records)
+                }
+        }
+    }
+}
+
+@MainActor
+final class ReaderSearchStabilityTests: XCTestCase {
+    private let fixedNow = Date(timeIntervalSince1970: 2_000_000_000)
+
+    private func percentile(_ values: [Double], _ fraction: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let index = min(sorted.count - 1, max(0, Int(ceil(fraction * Double(sorted.count))) - 1))
+        return sorted[index]
+    }
+
+    private func elapsedMs(since start: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    }
+
+    private func processResidentBytes() -> UInt64 {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(
+                    mach_task_self_,
+                    task_flavor_t(MACH_TASK_BASIC_INFO),
+                    $0,
+                    &count
+                )
+            }
+        }
+        return result == KERN_SUCCESS ? UInt64(info.resident_size) : 0
+    }
+
+    private func processCPUSeconds() -> Double {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
+        let system = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
+        return user + system
+    }
+
+    func testLocalSnapshotPublishesWith1000LocalAnd24Web() async {
+        let query = "合成本机新闻 关键词"
+        let localItems = (0..<1000).map { index in
+            NewsItem(
+                title: "合成本机新闻 \(index) 关键词",
+                url: "https://local\(index % 20).example/item/\(index)",
+                source: .weibo
+            )
+        }
+        let model = QuickSearchModel()
+        var localDurations: [Double] = []
+        var lastRows = 0
+        for iteration in 0..<55 {
+            let revisionBefore = model.presentationRevision
+            let start = DispatchTime.now().uptimeNanoseconds
+            model.searchLocal(query: query, newsItems: localItems, readingHistory: [], archiveEntries: [])
+            let deadline = Date().addingTimeInterval(5)
+            while !(model.presentationRevision > revisionBefore
+                && model.localSnapshotIsCurrent && !model.isLocalBuildPending
+                && model.publishedLocalQuery == query), Date() < deadline {
+                await Task.yield()
+            }
+            let elapsed = elapsedMs(since: start)
+            XCTAssertGreaterThan(model.presentationRevision, revisionBefore,
+                                 "local snapshot did not publish a new generation on iteration \(iteration)")
+            XCTAssertTrue(model.localSnapshotIsCurrent && !model.isLocalBuildPending,
+                          "local snapshot did not settle on iteration \(iteration)")
+            lastRows = model.localSnapshot.primaryRows.count
+            XCTAssertEqual(lastRows, 30, "local row count changed on iteration \(iteration)")
+            if iteration >= 5 { localDurations.append(elapsed) }
+        }
+        let localP50 = percentile(localDurations, 0.50)
+        let localP95 = percentile(localDurations, 0.95)
+
+        let webHits = (0..<24).map { index in
+            SearchHit(
+                url: "https://web\(index).example/article",
+                title: "合成本机新闻 关键词 网页 \(index)",
+                snippet: "合成本机新闻 关键词 数据",
+                publishedAt: fixedNow,
+                provider: .tavily,
+                providerRank: index + 1
+            )
+        }
+        let expectedWebURLs = webHits.map(\.url)
+        let fixedLocal = model.localSnapshot
+        var webDurations: [Double] = []
+        var lastRankedCount = 0
+        var lastComposedPrimary = 0
+        for iteration in 0..<55 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let policy = ReaderAutoSearchRelevance(query: query)
+            let ranked = QuickSearchRanker.rankWebHits(
+                webHits, query: query, now: fixedNow, admission: .automatic(policy)
+            )
+            let rows = ReaderSearchRows.compose(
+                local: fixedLocal,
+                web: ranked,
+                expanded: true,
+                researchOpen: false,
+                partialOpen: false
+            )
+            let elapsed = elapsedMs(since: start)
+            XCTAssertEqual(ranked.map(\.hit.url), expectedWebURLs,
+                           "web ranking order changed on iteration \(iteration)")
+            XCTAssertEqual(ranked.count, 24, "web row count changed on iteration \(iteration)")
+            XCTAssertEqual(rows.primary.count, 54,
+                           "composed primary row count changed on iteration \(iteration)")
+            lastRankedCount = ranked.count
+            lastComposedPrimary = rows.primary.count
+            if iteration >= 5 { webDurations.append(elapsed) }
+        }
+        let webP50 = percentile(webDurations, 0.50)
+        let webP95 = percentile(webDurations, 0.95)
+        print("STABILITY local-snapshot localWarmup=5 localSamples=\(localDurations.count) "
+            + "localP50ms=\(String(format: "%.3f", localP50)) localP95ms=\(String(format: "%.3f", localP95)) "
+            + "localRows=\(lastRows) webWarmup=5 webSamples=\(webDurations.count) "
+            + "webP50ms=\(String(format: "%.3f", webP50)) webP95ms=\(String(format: "%.3f", webP95)) "
+            + "webHits=24 ranked=\(lastRankedCount) composedPrimary=\(lastComposedPrimary)")
+        XCTAssertEqual(localDurations.count, 50)
+        XCTAssertEqual(webDurations.count, 50)
+        XCTAssertEqual(lastRows, 30)
+        XCTAssertEqual(lastRankedCount, 24)
+        XCTAssertEqual(lastComposedPrimary, 54)
+    }
+
+    private func makeSettings() -> AppSettings {
+        let settings = AppSettings()
+        settings.aiProvider = "deepseek"
+        settings.aiModel = "test-model"
+        settings.aiSearchModel = "test-model"
+        settings.aiSearchEnabled = true
+        settings.aiSearchUseWeb = true
+        settings.readerAutoSearchConsent = .granted
+        settings.cachedAPIKey = nil
+        return settings
+    }
+
+    private func waitSettled(_ session: ReaderAutoSearchSessionModel, timeout: TimeInterval = 2) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if session.phase != .running && session.phase != .idle && !session.isRetryingSummary {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return false
+    }
+
+    private func waitPortsDrained(_ ports: StabilityLockedInt, timeout: TimeInterval = 1) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if ports.current == 0 { return true }
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return ports.current == 0
+    }
+
+    func testSessionFeedbackAnd100RoundsWithFakePortsAndObservers() async {
+        let rounds = 100
+        var submitTimes: [Double] = []
+        var cancelTimes: [Double] = []
+        var oldPublications = 0
+        var closedRetryAllowed = 0
+        var leftoverPorts = 0
+        var leftoverObservers = 0
+        var cancelPhaseFailures = 0
+        var completedRounds = 0
+        var expectedCompletions = 0
+        var expectedInvalidations = 0
+        var roundFailures = 0
+        var drainFailures = 0
+        var modeCounts = [Int](repeating: 0, count: 4)
+        var peakObservers = 0
+        var peakActivePorts = 0
+        let network = StabilityNetworkSource(isOnline: true)
+        let center = ReaderAutoSearchAuthorizationCenter(networkSource: network)
+        let baselineObservers = network.activeObservers
+        var peakAboveBaseline = 0
+        let baselineRSS = processResidentBytes()
+        let baselineCPU = processCPUSeconds()
+        struct ResourceSample {
+            let round: Int
+            let rssBytes: UInt64
+            let cpuSeconds: Double
+            let rssDeltaBytes: Int64
+            let cpuDeltaMs: Double
+            let observersResidual: Int
+            let portsResidual: Int
+        }
+        var resourceSamples: [ResourceSample] = []
+
+        for round in 0..<rounds {
+            let settings = makeSettings()
+            let box = StabilitySettingsBox(settings)
+            let activePorts = StabilityLockedInt()
+            let mode = round % 4
+            modeCounts[mode] += 1
+            let blocking = (mode == 1 || mode == 3)
+            let baseTag = "T\(round)"
+            let query = "合成查询 \(baseTag)"
+            let fixedNow = self.fixedNow
+
+            let service = ReaderAutoSearchService(dependencies: ReaderAutoSearchDependencies(
+                authorize: {
+                    await MainActor.run { center.authorization(settings: box.value) }
+                },
+                networkAvailable: { await MainActor.run { network.isOnline } },
+                localSearch: { _ in [] },
+                search: { query, _, ticket in
+                    activePorts.increment()
+                    defer { activePorts.decrement() }
+                    if blocking {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 2_000_000)
+                        }
+                        throw CancellationError()
+                    }
+                    _ = ticket.consume()
+                    let text = query.text
+                    let hits = (0..<24).map { index in
+                        SearchHit(
+                            url: "https://web\(index).example/article",
+                            title: "\(text) 网页 \(index)",
+                            snippet: "\(text) 数据",
+                            publishedAt: fixedNow,
+                            provider: .tavily,
+                            providerRank: index + 1
+                        )
+                    }
+                    return SearchBatch(
+                        hits: hits, providers: [.tavily], attempts: 1,
+                        failovers: 0, fetchedAt: fixedNow
+                    )
+                },
+                read: { hit in
+                    .document(ResearchDocument(
+                        url: hit.url,
+                        title: hit.title,
+                        text: hit.title + " 数据说明。" + String(repeating: "中性附录内容。", count: 70),
+                        publishedAt: fixedNow,
+                        fetchedAt: fixedNow,
+                        source: .direct
+                    ))
+                },
+                summarize: { _ in throw AIChatError.timeout },
+                canDispatchSummary: { true },
+                searchSettings: ReaderAutoSearchSearchSettings(
+                    enabledProviders: [.tavily], automaticDailyLimit: 20
+                ),
+                language: .zh,
+                model: "test-model",
+                now: { fixedNow }
+            ))
+            var session: ReaderAutoSearchSessionModel? = ReaderAutoSearchSessionModel(
+                networkSource: network,
+                authorizationCenter: center
+            )
+            session?.makeService = { _, _, _ in service }
+
+            let submitStart = DispatchTime.now().uptimeNanoseconds
+            session?.submit(query: query, settings: settings, isPrivate: false, localResults: [])
+            submitTimes.append(elapsedMs(since: submitStart))
+            let running = session?.phase == .running
+            if !running { cancelPhaseFailures += 1 }
+
+            switch mode {
+            case 0:
+                let next = "合成查询 N\(round)"
+                let nextStart = DispatchTime.now().uptimeNanoseconds
+                session?.submit(query: next, settings: settings, isPrivate: false, localResults: [])
+                submitTimes.append(elapsedMs(since: nextStart))
+                expectedCompletions += 1
+                let settled = await waitSettled(session!)
+                if settled { completedRounds += 1 } else { roundFailures += 1 }
+                if session?.phase != .completed || session?.query != next
+                    || session?.summaryOutcome != .timeout {
+                    roundFailures += 1
+                }
+                if session?.summary != nil || session?.showsResults(for: query) == true
+                    || !(session?.candidates.allSatisfy { $0.hit.title.contains("N\(round)") } ?? false) {
+                    oldPublications += 1
+                }
+                let cancelStart = DispatchTime.now().uptimeNanoseconds
+                session?.cancel(preserveResults: true)
+                cancelTimes.append(elapsedMs(since: cancelStart))
+                if session?.phase != .completed || session?.summary != nil {
+                    roundFailures += 1
+                }
+                if session?.canRetrySummary == true { closedRetryAllowed += 1 }
+                if session?.retrySummary(settings: settings, isPrivate: false) == true {
+                    closedRetryAllowed += 1
+                }
+
+            case 1:
+                let cancelStart = DispatchTime.now().uptimeNanoseconds
+                session?.cancel(preserveResults: true)
+                cancelTimes.append(elapsedMs(since: cancelStart))
+                if session?.phase != .cancelled || session?.readingProgress != nil {
+                    cancelPhaseFailures += 1
+                }
+                if session?.phase != .cancelled || session?.summary != nil
+                    || !(session?.candidates.isEmpty ?? false)
+                    || !(session?.pages.isEmpty ?? false) {
+                    roundFailures += 1
+                }
+                if session?.summary != nil { oldPublications += 1 }
+                if session?.canRetrySummary == true { closedRetryAllowed += 1 }
+                if session?.retrySummary(settings: settings, isPrivate: false) == true {
+                    closedRetryAllowed += 1
+                }
+
+            case 2:
+                expectedCompletions += 1
+                let firstSettled = await waitSettled(session!)
+                if firstSettled { completedRounds += 1 } else { roundFailures += 1 }
+                if session?.phase != .completed || session?.query != query
+                    || session?.summaryOutcome != .timeout {
+                    roundFailures += 1
+                }
+                if session?.summary != nil { oldPublications += 1 }
+                let cancelStart = DispatchTime.now().uptimeNanoseconds
+                session?.cancel(preserveResults: true)
+                cancelTimes.append(elapsedMs(since: cancelStart))
+                if session?.phase != .completed || session?.summary != nil {
+                    roundFailures += 1
+                }
+                if session?.canRetrySummary == true { closedRetryAllowed += 1 }
+                if session?.retrySummary(settings: settings, isPrivate: false) == true {
+                    closedRetryAllowed += 1
+                }
+                let reopened = "合成查询 R\(round)"
+                let reopenStart = DispatchTime.now().uptimeNanoseconds
+                session?.submit(query: reopened, settings: settings, isPrivate: false, localResults: [])
+                submitTimes.append(elapsedMs(since: reopenStart))
+                expectedCompletions += 1
+                let reopenedSettled = await waitSettled(session!)
+                if reopenedSettled { completedRounds += 1 } else { roundFailures += 1 }
+                if session?.phase != .completed || session?.query != reopened
+                    || session?.summaryOutcome != .timeout {
+                    roundFailures += 1
+                }
+                if session?.summary != nil || session?.showsResults(for: query) == true
+                    || session?.showsResults(for: reopened) != true {
+                    oldPublications += 1
+                }
+                let closeStart = DispatchTime.now().uptimeNanoseconds
+                session?.cancel(preserveResults: true)
+                cancelTimes.append(elapsedMs(since: closeStart))
+                if session?.phase != .completed || session?.summary != nil {
+                    roundFailures += 1
+                }
+
+            default:
+                session?.updatePagePrivacy(true)
+                let cancelStart = DispatchTime.now().uptimeNanoseconds
+                session?.cancel(preserveResults: true)
+                cancelTimes.append(elapsedMs(since: cancelStart))
+                expectedInvalidations += 1
+                if session?.phase != .invalidated || session?.summary != nil
+                    || !(session?.pages.isEmpty ?? false) || session?.summaryEvidence != nil
+                    || !(session?.candidates.isEmpty ?? false)
+                    || !(session?.verifiedPoints.isEmpty ?? false) {
+                    oldPublications += 1
+                }
+            }
+
+            if !(await waitPortsDrained(activePorts)) {
+                leftoverPorts += max(1, activePorts.current)
+                drainFailures += 1
+            }
+            if activePorts.current != 0 { drainFailures += 1 }
+            peakActivePorts = max(peakActivePorts, activePorts.peak)
+            session = nil
+            let releaseDeadline = Date().addingTimeInterval(0.5)
+            while network.activeObservers > baselineObservers, Date() < releaseDeadline {
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 500_000)
+            }
+            if network.activeObservers > baselineObservers {
+                leftoverObservers += network.activeObservers - baselineObservers
+            }
+            peakAboveBaseline = max(peakAboveBaseline, network.peakObservers - baselineObservers)
+            peakObservers = max(peakObservers, network.peakObservers)
+
+            if (round + 1) % 20 == 0 {
+                let rss = processResidentBytes()
+                let cpu = processCPUSeconds()
+                let rssDelta = Int64(bitPattern: rss) - Int64(bitPattern: baselineRSS)
+                let cpuDeltaMs = (cpu - baselineCPU) * 1_000
+                let sample = ResourceSample(
+                    round: round + 1,
+                    rssBytes: rss,
+                    cpuSeconds: cpu,
+                    rssDeltaBytes: rssDelta,
+                    cpuDeltaMs: cpuDeltaMs,
+                    observersResidual: network.activeObservers - baselineObservers,
+                    portsResidual: activePorts.current
+                )
+                resourceSamples.append(sample)
+                print("STABILITY sample round=\(sample.round) rssBytes=\(sample.rssBytes) "
+                    + "rssDeltaBytes=\(sample.rssDeltaBytes) "
+                    + "cpuSeconds=\(String(format: "%.3f", sample.cpuSeconds)) "
+                    + "cpuDeltaMs=\(String(format: "%.3f", sample.cpuDeltaMs)) "
+                    + "observersResidual=\(sample.observersResidual) "
+                    + "portsResidual=\(sample.portsResidual)")
+            }
+        }
+
+        let submitP50 = percentile(submitTimes, 0.50)
+        let submitP95 = percentile(submitTimes, 0.95)
+        let cancelP50 = percentile(cancelTimes, 0.50)
+        let cancelP95 = percentile(cancelTimes, 0.95)
+        print("STABILITY session rounds=\(rounds) submitSamples=\(submitTimes.count) "
+            + "submitP50ms=\(String(format: "%.3f", submitP50)) submitP95ms=\(String(format: "%.3f", submitP95)) "
+            + "cancelSamples=\(cancelTimes.count) cancelP50ms=\(String(format: "%.3f", cancelP50)) "
+            + "cancelP95ms=\(String(format: "%.3f", cancelP95)) oldPublications=\(oldPublications) "
+            + "closedRetryAllowed=\(closedRetryAllowed) leftoverPorts=\(leftoverPorts) "
+            + "leftoverObservers=\(leftoverObservers) baselineObservers=\(baselineObservers) "
+            + "peakObservers=\(peakObservers) peakAboveBaseline=\(peakAboveBaseline) "
+            + "peakActivePorts=\(peakActivePorts) completedRounds=\(completedRounds) "
+            + "expectedCompletions=\(expectedCompletions) expectedInvalidations=\(expectedInvalidations) "
+            + "cancelPhaseFailures=\(cancelPhaseFailures) roundFailures=\(roundFailures) "
+            + "drainFailures=\(drainFailures) modeCounts=\(modeCounts) samples=\(resourceSamples.count)")
+        XCTAssertLessThanOrEqual(submitP95, 100, "submit to running p95 exceeds 100ms")
+        XCTAssertLessThanOrEqual(cancelP95, 100, "cancel to feedback p95 exceeds 100ms")
+        XCTAssertEqual(oldPublications, 0, "stale or closed session published old content")
+        XCTAssertEqual(closedRetryAllowed, 0, "a closed session allowed retry")
+        XCTAssertEqual(leftoverPorts, 0, "fake port stayed active after cancel/close")
+        XCTAssertEqual(leftoverObservers, 0, "network observers leaked after session release")
+        XCTAssertEqual(cancelPhaseFailures, 0, "cancel/submit feedback state mismatch")
+        XCTAssertEqual(modeCounts, [25, 25, 25, 25])
+        XCTAssertEqual(expectedCompletions, 75)
+        XCTAssertEqual(completedRounds, 75)
+        XCTAssertEqual(expectedInvalidations, 25)
+        XCTAssertEqual(roundFailures, 0)
+        XCTAssertEqual(drainFailures, 0)
+        XCTAssertEqual(resourceSamples.count, 5)
+        for sample in resourceSamples {
+            XCTAssertGreaterThan(sample.rssBytes, 0)
+            XCTAssertGreaterThanOrEqual(sample.cpuSeconds, baselineCPU)
+            XCTAssertEqual(sample.observersResidual, 0)
+            XCTAssertEqual(sample.portsResidual, 0)
+        }
+    }
+
+    func testOffscreenSuccessStateAt450ShowsRealSummaryAndTwoResultRows() async throws {
+        let zh = SuccessLayoutFixture.make(.zh)
+        let legacyMatches: (String, String) -> Bool = { candidate, target in
+            let compact = candidate.filter { !$0.isWhitespace }
+            let normalized = compact.replacingOccurrences(of: "，", with: "")
+            let compactTarget = target.filter { !$0.isWhitespace }
+            let normalizedTarget = compactTarget.replacingOccurrences(of: "，", with: "")
+            return compact.contains(compactTarget) || normalized.contains(normalizedTarget)
+                || compactTarget.contains(compact) && compact.count >= 6
+        }
+        let residual = String(zh.quote.prefix(8))
+        XCTAssertTrue(legacyMatches(residual, zh.quote),
+                      "legacy OCR predicate accepted a residual fragment as complete text")
+        XCTAssertTrue(legacyMatches(zh.sharedPrefix, zh.title1)
+                        && legacyMatches(zh.sharedPrefix, zh.title2),
+                      "legacy OCR predicate accepted the shared prefix for both titles")
+        XCTAssertTrue(zh.title1.hasPrefix(zh.sharedPrefix))
+        XCTAssertTrue(zh.title2.hasPrefix(zh.sharedPrefix))
+        XCTAssertTrue(zh.quote.hasPrefix(zh.sharedPrefix))
+        print("MATCHER-COUNTEREXAMPLE legacyResidualAccepted=true legacySharedPrefixAcceptedForBothTitles=true")
+
+        let monitor = ReaderAutoSearchNetworkMonitor.shared
+        let previousOnline = monitor.isOnline
+        monitor.updateOnline(true)
+        defer { monitor.updateOnline(previousOnline) }
+
+        for language in [AppLanguage.zh, .en] {
+            for width in [CGFloat(340), 360] {
+                try await verifySuccessLayout(language: language, width: width, height: 450)
+            }
+        }
+    }
+
+    private func hostingScrollViews(in view: NSView) -> [NSScrollView] {
+        var result: [NSScrollView] = []
+        if let scroll = view as? NSScrollView { result.append(scroll) }
+        for subview in view.subviews {
+            result.append(contentsOf: hostingScrollViews(in: subview))
+        }
+        return result
+    }
+
+    private func rectContained(
+        _ rect: CGRect,
+        in container: CGRect,
+        tolerance: CGFloat = 0.5
+    ) -> Bool {
+        rect.width > 0 && rect.height > 0
+            && rect.minX >= container.minX - tolerance
+            && rect.maxX <= container.maxX + tolerance
+            && rect.minY >= container.minY - tolerance
+            && rect.maxY <= container.maxY + tolerance
+    }
+
+    private func verifySuccessLayout(
+        language: AppLanguage,
+        width: CGFloat,
+        height: CGFloat
+    ) async throws {
+        let fixture = SuccessLayoutFixture.make(language)
+        let fixedNow = self.fixedNow
+        let searchCalls = StabilityLockedInt()
+        let readCalls = StabilityLockedInt()
+        let modelCalls = StabilityLockedInt()
+        let settings = makeSettings()
+        settings.appLanguage = language
+        let network = StabilityNetworkSource(isOnline: true)
+        let center = ReaderAutoSearchAuthorizationCenter(networkSource: network)
+        let box = StabilitySettingsBox(settings)
+        let hit1 = SearchHit(
+            url: "https://layout-a.example/story/1",
+            title: fixture.title1,
+            snippet: fixture.snippet,
+            publishedAt: fixedNow,
+            provider: .tavily,
+            providerRank: 1
+        )
+        let hit2 = SearchHit(
+            url: "https://layout-longer-b.example/story/2",
+            title: fixture.title2,
+            snippet: fixture.snippet,
+            publishedAt: fixedNow,
+            provider: .tavily,
+            providerRank: 2
+        )
+        let service = ReaderAutoSearchService(dependencies: ReaderAutoSearchDependencies(
+            authorize: {
+                await MainActor.run { center.authorization(settings: box.value) }
+            },
+            networkAvailable: { await MainActor.run { network.isOnline } },
+            localSearch: { _ in [] },
+            search: { _, _, ticket in
+                searchCalls.increment()
+                _ = ticket.consume()
+                return SearchBatch(
+                    hits: [hit1, hit2],
+                    providers: [.tavily],
+                    attempts: 1,
+                    failovers: 0,
+                    fetchedAt: fixedNow
+                )
+            },
+            read: { hit in
+                readCalls.increment()
+                return .document(ResearchDocument(
+                    url: hit.url,
+                    title: hit.title,
+                    text: fixture.body(for: hit),
+                    publishedAt: fixedNow,
+                    fetchedAt: fixedNow,
+                    source: .direct
+                ))
+            },
+            summarize: { _ in
+                modelCalls.increment()
+                let payload = """
+                {"points":[{"text":"\(fixture.quote)","evidence":[{"index":1,"quote":"\(fixture.quote)"}]}],"conflicts":[]}
+                """
+                return AIChatResponse(text: payload, truncated: false)
+            },
+            canDispatchSummary: { true },
+            searchSettings: ReaderAutoSearchSearchSettings(
+                enabledProviders: [.tavily], automaticDailyLimit: 20
+            ),
+            language: language,
+            model: "test-model",
+            thinking: .medium,
+            now: { fixedNow }
+        ))
+        let session = ReaderAutoSearchSessionModel(
+            networkSource: network,
+            authorizationCenter: center
+        )
+        session.makeService = { _, _, _ in service }
+        session.submit(query: fixture.query, settings: settings, isPrivate: false, localResults: [])
+        let settled = await waitSettled(session)
+        XCTAssertTrue(settled, "\(language.rawValue) \(Int(width)): success session did not settle")
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertEqual(session.summaryOutcome, .success)
+        let summary = try XCTUnwrap(session.summary)
+        XCTAssertEqual(summary.points.count, 1)
+        XCTAssertEqual(summary.points.first?.text, fixture.quote)
+        XCTAssertEqual(summary.points.first?.quotes, [fixture.quote])
+        XCTAssertEqual(summary.points.first?.evidence, [1])
+        XCTAssertEqual(session.verifiedPoints.count, 1)
+        XCTAssertEqual(session.verifiedPoints.first?.text, fixture.quote)
+        XCTAssertEqual(session.candidates.count, 2)
+        XCTAssertEqual(session.candidates.map(\.hit.title), [fixture.title1, fixture.title2])
+        XCTAssertEqual(searchCalls.current, 1)
+        XCTAssertEqual(readCalls.current, 2)
+        XCTAssertEqual(modelCalls.current, 1)
+
+        let quick = QuickSearchModel()
+        quick.searchLocal(query: fixture.query, newsItems: [], readingHistory: [], archiveEntries: [])
+        let quickDeadline = Date().addingTimeInterval(2)
+        while !(quick.localSnapshotIsCurrent && !quick.isLocalBuildPending
+            && quick.publishedLocalQuery == fixture.query), Date() < quickDeadline {
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(quick.publishedLocalQuery, fixture.query)
+
+        let dateText = QuickSearchContent.dateLabel(
+            fixedNow,
+            kind: .published,
+            language: language
+        )
+        let meta1 = "\(hit1.domain) · \(dateText)"
+        let meta2 = "\(hit2.domain) · \(dateText)"
+        let targetTexts = [fixture.quote, fixture.title1, fixture.title2, meta1, meta2]
+        let expectedCounts = targetTexts.map(\.count)
+        XCTAssertEqual(
+            Set(expectedCounts).count,
+            expectedCounts.count,
+            "\(language.rawValue) \(Int(width)): target fixture lengths must stay unique"
+        )
+        let targetCountSet = Set(expectedCounts)
+
+        let auxiliary = ReaderAuxiliaryModel()
+        auxiliary.open(.search)
+        let rail = ReaderAuxiliaryRail(
+            auxiliary: auxiliary,
+            searchModel: AISearchPanelModel(privacyAcknowledged: false),
+            quickSearchModel: quick,
+            autoSearchModel: session,
+            archiveController: AISearchArchiveController(),
+            activeNewsItems: [],
+            readingHistory: [],
+            pageContext: PageSummaryPanelContext(
+                title: "Layout success \(language.rawValue)",
+                url: "https://example.com/story",
+                isPrivate: false,
+                language: language
+            ),
+            language: language,
+            isActiveTab: true,
+            onOpenResult: { _ in },
+            onOpenSource: { _ in },
+            onConfigureAI: {},
+            onClose: {},
+            onOpenCitation: { _ in },
+            onSwitchToReaderMode: {},
+            width: width
+        )
+        .environment(settings)
+        .environment(\.newsBarTheme, AppTheme.modern)
+        .preferredColorScheme(.light)
+        .frame(width: width, height: height)
+        let size = CGSize(width: width, height: height)
+        let layoutBox = NativeLayoutBox()
+        let root = NativeTextLayoutReader(
+            content: AnyView(ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                rail
+            }),
+            box: layoutBox
+        )
+        .frame(width: width, height: height)
+        let host = NSHostingView(rootView: root)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        let expectedViewportWidth = width - ReaderSearchMetrics.horizontalInset * 2
+        func resultScrollViews() -> [NSScrollView] {
+            hostingScrollViews(in: host).filter { scroll in
+                let rect = scroll.convert(scroll.bounds, to: host)
+                return !scroll.isHidden
+                    && abs(rect.minX - ReaderSearchMetrics.horizontalInset) <= 1.0
+                    && abs(rect.width - expectedViewportWidth) <= 1.0
+                    && rect.height > 0
+            }
+        }
+        let deadline = Date().addingTimeInterval(3)
+        var captured: [NativeTextLayout] = []
+        while Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            captured = layoutBox.current
+            let counts = Set(captured.map(\.characterCount))
+            if targetCountSet.isSubset(of: counts), !resultScrollViews().isEmpty {
+                let scrolls = resultScrollViews()
+                let rect = scrolls[0].convert(scrolls[0].bounds, to: host)
+                if rect.height > 0 { break }
+            }
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        host.layoutSubtreeIfNeeded()
+        captured = layoutBox.current
+        let scrolls = resultScrollViews()
+        XCTAssertEqual(scrolls.count, 1, "\(language.rawValue) \(Int(width)): expected one results scroll viewport")
+        guard let scroll = scrolls.first else {
+            window.contentView = nil
+            return
+        }
+        let viewport = scroll.convert(scroll.bounds, to: host)
+        XCTAssertFalse(scroll.isHidden)
+        XCTAssertTrue(rectContained(viewport, in: host.bounds),
+                      "\(language.rawValue) \(Int(width)): viewport \(viewport) must stay inside window \(host.bounds)")
+        XCTAssertFalse(captured.isEmpty, "native Text.LayoutKey produced no layouts")
+        XCTAssertFalse(captured.contains { layout in
+            layout.isTruncated && targetCountSet.contains(layout.characterCount)
+        }, "no target text may be truncated")
+
+        var seenIndices = Set<Int>()
+        var verifiedRoles: [String] = []
+        func verifyTarget(
+            _ role: String,
+            text: String
+        ) -> NativeTextLayout? {
+            let matches = captured.enumerated().filter { $0.element.characterCount == text.count }
+            guard matches.count == 1 else {
+                let observed = captured.map { "chars=\($0.characterCount)/lines=\($0.lines.count)/trunc=\($0.isTruncated)/bounds=\($0.bounds)" }
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) expected exactly one complete Text.Layout with \(text.count) characters, got \(matches.count); observed=\(observed)")
+                return nil
+            }
+            let index = matches[0].offset
+            let layout = matches[0].element
+            guard seenIndices.insert(index).inserted else {
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) reused the same native layout element")
+                return nil
+            }
+            guard !layout.isTruncated else {
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) is truncated")
+                return nil
+            }
+            let lineCharacterCount = layout.lines.reduce(0) { $0 + $1.characterCount }
+            guard lineCharacterCount == text.count else {
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) visible character count \(lineCharacterCount) != \(text.count)")
+                return nil
+            }
+            guard layout.lines.allSatisfy({
+                $0.typographicBounds.width > 0 && $0.typographicBounds.height > 0
+            }) else {
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) has an empty line box")
+                return nil
+            }
+            guard rectContained(layout.bounds, in: viewport) else {
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) bounds \(layout.bounds) not fully inside results viewport \(viewport)")
+                return nil
+            }
+            guard rectContained(layout.bounds, in: host.bounds) else {
+                XCTFail("\(language.rawValue) \(Int(width)): \(role) bounds \(layout.bounds) not fully inside window \(host.bounds)")
+                return nil
+            }
+            verifiedRoles.append(role)
+            return layout
+        }
+
+        let summaryLayout = verifyTarget("summary", text: fixture.quote)
+        if let layout = summaryLayout {
+            XCTAssertGreaterThanOrEqual(layout.lines.count, 2,
+                                        "\(language.rawValue) \(Int(width)): summary must be multi-line")
+            XCTAssertLessThanOrEqual(layout.lines.count, 4,
+                                     "\(language.rawValue) \(Int(width)): summary must fit the 4-line default")
+        }
+        let title1Layout = verifyTarget("title1", text: fixture.title1)
+        if let layout = title1Layout {
+            XCTAssertEqual(layout.lines.count, 2,
+                           "\(language.rawValue) \(Int(width)): title1 actual lines \(layout.lines.count)")
+        }
+        let meta1Layout = verifyTarget("meta1", text: meta1)
+        if let layout = meta1Layout {
+            XCTAssertEqual(layout.lines.count, 1,
+                           "\(language.rawValue) \(Int(width)): meta1 must be one complete line")
+        }
+        let title2Layout = verifyTarget("title2", text: fixture.title2)
+        if let layout = title2Layout {
+            XCTAssertEqual(layout.lines.count, 2,
+                           "\(language.rawValue) \(Int(width)): title2 actual lines \(layout.lines.count)")
+        }
+        let meta2Layout = verifyTarget("meta2", text: meta2)
+        if let layout = meta2Layout {
+            XCTAssertEqual(layout.lines.count, 1,
+                           "\(language.rawValue) \(Int(width)): meta2 must be one complete line")
+        }
+
+        if let summaryLayout, let title1Layout, let meta1Layout,
+           let title2Layout, let meta2Layout {
+            XCTAssertLessThanOrEqual(summaryLayout.bounds.maxY, title1Layout.bounds.minY + 0.5)
+            XCTAssertLessThanOrEqual(title1Layout.bounds.maxY, meta1Layout.bounds.minY + 0.5)
+            XCTAssertLessThanOrEqual(meta1Layout.bounds.maxY, title2Layout.bounds.minY + 0.5)
+            XCTAssertLessThanOrEqual(title2Layout.bounds.maxY, meta2Layout.bounds.minY + 0.5)
+        }
+        XCTAssertEqual(verifiedRoles.count, 5, "all five target native layouts must verify")
+        XCTAssertEqual(Set(verifiedRoles), Set(["summary", "title1", "meta1", "title2", "meta2"]))
+        let summaryLineSummary = (summaryLayout?.lines ?? []).map {
+            "\($0.characterCount)ch/\(String(format: "%.1f", $0.typographicBounds.width))w"
+        }.joined(separator: ",")
+        print("STABILITY success-layout lang=\(language.rawValue) width=\(Int(width)) height=\(Int(height)) "
+            + "viewport=\(viewport) window=\(host.bounds) phase=\(String(describing: session.phase)) "
+            + "outcome=\(session.summaryOutcome.rawValue) candidates=\(session.candidates.count) "
+            + "searchCalls=\(searchCalls.current) readCalls=\(readCalls.current) modelCalls=\(modelCalls.current) "
+            + "summaryLines=\(summaryLayout?.lines.count ?? -1)[\(summaryLineSummary)] summaryBounds=\(summaryLayout?.bounds ?? .zero) "
+            + "title1Lines=\(title1Layout?.lines.count ?? -1) title1Bounds=\(title1Layout?.bounds ?? .zero) "
+            + "meta1Lines=\(meta1Layout?.lines.count ?? -1) meta1Bounds=\(meta1Layout?.bounds ?? .zero) "
+            + "title2Lines=\(title2Layout?.lines.count ?? -1) title2Bounds=\(title2Layout?.bounds ?? .zero) "
+            + "meta2Lines=\(meta2Layout?.lines.count ?? -1) meta2Bounds=\(meta2Layout?.bounds ?? .zero)")
+        window.contentView = nil
+    }
+
+    private func searchField(in root: NSView) -> NSSearchField? {
+        if let field = root as? NSSearchField { return field }
+        for subview in root.subviews {
+            if let found = searchField(in: subview) { return found }
+        }
+        return nil
+    }
+
+    func testOffscreenLayoutGapMatrix340And360At450And720() throws {
+        let themes: [(name: String, theme: AppTheme, scheme: ColorScheme)] = [
+            ("modern-light", .modern, .light),
+            ("modern-dark", .modern, .dark),
+            ("paper", .retroEditorial, .light),
+        ]
+        struct Combination {
+            let width: CGFloat
+            let height: CGFloat
+            let language: AppLanguage
+            let themeName: String
+            let theme: AppTheme
+            let scheme: ColorScheme
+        }
+        var combinations: [Combination] = []
+        // zh was not covered at 340/360 x 450/720; en at 720 was also missing.
+        for width in [CGFloat(340), 360] {
+            for height in [CGFloat(450), 720] {
+                for (name, theme, scheme) in themes {
+                    combinations.append(Combination(
+                        width: width, height: height, language: .zh,
+                        themeName: name, theme: theme, scheme: scheme
+                    ))
+                }
+            }
+            for (name, theme, scheme) in themes {
+                combinations.append(Combination(
+                    width: width, height: 720, language: .en,
+                    themeName: name, theme: theme, scheme: scheme
+                ))
+            }
+        }
+
+        var rendered = 0
+        for combo in combinations {
+            let settings = AppSettings()
+            settings.appTheme = combo.theme
+            settings.appLanguage = combo.language
+            let auxiliary = ReaderAuxiliaryModel()
+            auxiliary.open(.search)
+            let quickModel = QuickSearchModel()
+            quickModel.searchLocal(
+                query: "苹果 AI",
+                newsItems: [NewsItem(
+                    title: combo.language == .zh ? "苹果 AI 语音功能延期" : "Apple AI voice delay",
+                    url: "https://local.example/story",
+                    source: .weibo
+                )],
+                readingHistory: [],
+                archiveEntries: []
+            )
+            let rail = ReaderAuxiliaryRail(
+                auxiliary: auxiliary,
+                searchModel: AISearchPanelModel(privacyAcknowledged: false),
+                quickSearchModel: quickModel,
+                autoSearchModel: ReaderAutoSearchSessionModel(),
+                archiveController: AISearchArchiveController(),
+                activeNewsItems: [],
+                readingHistory: [],
+                pageContext: PageSummaryPanelContext(
+                    title: "Layout matrix", url: "https://example.com/story",
+                    isPrivate: false, language: combo.language
+                ),
+                language: combo.language,
+                isActiveTab: true,
+                onOpenResult: { _ in },
+                onOpenSource: { _ in },
+                onConfigureAI: {},
+                onClose: {},
+                onOpenCitation: { _ in },
+                onSwitchToReaderMode: {},
+                width: combo.width
+            )
+            .environment(settings)
+            .environment(\.newsBarTheme, combo.theme)
+            .preferredColorScheme(combo.scheme)
+            .frame(width: combo.width, height: combo.height)
+
+            let size = CGSize(width: combo.width, height: combo.height)
+            let host = NSHostingView(rootView: AnyView(ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                rail
+            }))
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = host
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            let field = try XCTUnwrap(searchField(in: host), "missing search field for \(combo)")
+            let windowRect = field.convert(field.bounds, to: nil)
+            let rect = host.convert(windowRect, from: nil)
+            let submit = ReaderSearchMetrics.submitRect(railWidth: combo.width)
+            let tolerance: CGFloat = 1.0
+            XCTAssertEqual(rect.minX, ReaderSearchMetrics.horizontalInset, accuracy: tolerance)
+            XCTAssertEqual(
+                rect.width,
+                ReaderSearchMetrics.searchFieldInputWidth(railWidth: combo.width),
+                accuracy: tolerance
+            )
+            XCTAssertLessThanOrEqual(
+                rect.maxX,
+                submit.minX - ReaderSearchMetrics.searchFieldControlGap + 0.5
+            )
+            XCTAssertLessThanOrEqual(host.fittingSize.width, combo.width + 0.5)
+            XCTAssertTrue((field.placeholderString ?? "").isEmpty == false)
+
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(png.count, 3000, "render should not be nearly empty for \(combo)")
+            rendered += 1
+            print("LAYOUT gap width=\(Int(combo.width)) height=\(Int(combo.height)) "
+                + "lang=\(combo.language.rawValue) theme=\(combo.themeName) "
+                + "fieldX=\(String(format: "%.1f", rect.minX)) fieldW=\(String(format: "%.1f", rect.width)) "
+                + "pngBytes=\(png.count)")
+            window.contentView = nil
+        }
+        print("LAYOUT-GAP total=\(rendered) widthSet=340/360 heightSet=450/720 "
+            + "languages=zh/en themes=modern-light/modern-dark/paper")
+        XCTAssertEqual(rendered, combinations.count)
+    }
+}

@@ -314,6 +314,67 @@ final class QuickSearchModelTests: XCTestCase {
         model.resetFilters()
         XCTAssertFalse(model.hasActiveFilters)
     }
+
+    /// The reported case: `苹果 Apple at Work 活动` used to keep every row that
+    /// shared "at" or matched "work" inside "network", so the partial section
+    /// was full of unrelated pages.
+    func testMixedScriptQueryKeepsTheProgrammeAndDropsSubstringNoise() {
+        let model = QuickSearchModel()
+        let programme = NewsItem(
+            title: "Apple at Work 活动方案发布",
+            url: "https://apple.example/apple-at-work",
+            source: .weibo
+        )
+        let networkNoise = NewsItem(
+            title: "网络安全 network 苹果动态",
+            url: "https://noise.example/network",
+            source: .weibo
+        )
+        let caseNoise = NewsItem(
+            title: "苹果手机壳新品上架",
+            url: "https://shop.example/case",
+            source: .weibo
+        )
+
+        model.searchLocal(
+            query: "苹果 Apple at Work 活动",
+            newsItems: [programme, networkNoise, caseNoise],
+            readingHistory: [],
+            archiveEntries: []
+        )
+
+        let primaryIDs = model.localResults.map(\.id)
+        XCTAssertTrue(primaryIDs.contains(QuickSearchResult.news(programme).id))
+        XCTAssertFalse(model.localPartialResults.contains { $0.id == QuickSearchResult.news(networkNoise).id })
+        XCTAssertFalse(model.localPartialResults.contains { $0.id == QuickSearchResult.news(caseNoise).id })
+    }
+
+    /// The rail gates rows, counts and keyboard order on the query the snapshot
+    /// was built for, so typing a new query never presents the old rows as the
+    /// new answer while a large corpus is still being scored.
+    func testLocalSnapshotKnowsWhichQueryItWasBuiltFor() {
+        let model = QuickSearchModel()
+        let item = NewsItem(
+            title: "Alpha report",
+            url: "https://example.com/alpha",
+            source: .weibo
+        )
+
+        model.searchLocal(
+            query: "alpha",
+            newsItems: [item],
+            readingHistory: [],
+            archiveEntries: []
+        )
+
+        XCTAssertTrue(model.localSnapshotIsCurrent)
+        XCTAssertFalse(model.isLocalBuildPending)
+        XCTAssertEqual(model.publishedLocalQuery, "alpha")
+
+        model.query = "beta"
+        XCTAssertFalse(model.localSnapshotIsCurrent)
+        XCTAssertEqual(model.publishedLocalQuery, "alpha")
+    }
 }
 
 private func historyEntry(title: String, url: String) -> ReaderHistoryEntry {

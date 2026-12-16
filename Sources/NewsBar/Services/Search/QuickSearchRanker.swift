@@ -45,10 +45,12 @@ enum QuickSearchRanker {
     ) -> QuickSearchMatch? {
         guard let scored = QuickSearchScoring.score(
             query: query,
-            title: title,
-            aliases: aliases,
-            body: body,
-            url: url
+            document: QuickSearchText.PreparedDocument(
+                title: title,
+                aliases: aliases,
+                body: body,
+                url: url
+            )
         ) else { return nil }
 
         let snippetSource = body.isEmpty ? title : body
@@ -70,7 +72,8 @@ enum QuickSearchRanker {
     // MARK: - Web / AI candidates
 
     /// Orders explicit web hits with the same ideas the research pipeline uses:
-    /// source tier, topic coverage and a per-domain diversity cap. This is a
+    /// relevance first, then freshness, an explicit first-party page and an
+    /// independent source, with a per-domain diversity cap at the end. This is a
     /// presentation ordering only; `SearchRouter` failover is untouched.
     ///
     /// Cross-domain reprints are detected with title + snippet (or an existing
@@ -82,39 +85,80 @@ enum QuickSearchRanker {
         _ hits: [SearchHit],
         query: String,
         existingCanonicalURLs: Set<String> = [],
-        maxPerDomain: Int = 2
+        maxPerDomain: Int = 2,
+        now: Date = Date(),
+        admission: QuickSearchWebAdmission = .manual
     ) -> [QuickSearchWebCandidate] {
         guard !hits.isEmpty else { return [] }
 
+        // One prepared topic for every hit. Relevance is a set intersection, so
+        // normalizing the query once removes that work from the per-hit loop.
+        let topic = TopicFingerprint.prepare(query)
         var seenCanonical: Set<String> = []
-        var originals: [WebFingerprint] = []
+        var index = WebIndex()
         var candidates: [QuickSearchWebCandidate] = []
 
         for hit in hits {
             let canonical = hit.canonicalURL
             guard !canonical.isEmpty, seenCanonical.insert(canonical).inserted else { continue }
 
+            candidates.append(index.candidate(hit, topic: topic, localURLs: existingCanonicalURLs,
+                                              admission: admission))
+        }
+        return orderedWebCandidates(candidates, maxPerDomain: maxPerDomain, now: now)
+    }
+
+    struct WebIndex: Sendable {
+        private var originals: [WebFingerprint] = []
+        private(set) var coveredSides: Set<String> = []
+
+        mutating func candidate(
+            _ hit: SearchHit, topic: TopicFingerprint.Prepared, localURLs: Set<String>,
+            admission: QuickSearchWebAdmission
+        ) -> QuickSearchWebCandidate {
+            let canonical = hit.canonicalURL
+            let text = hit.title + " " + hit.snippet
+            let onTopic: Bool
+            let relevance: Double
+            var sides: Set<String> = []
+            switch admission {
+            case .manual:
+                let combined = TopicFingerprint.prepare(text)
+                onTopic = TopicFingerprint.isSearchRelevant(combined, topic: topic)
+                relevance = TopicFingerprint.searchCoverage(of: topic, in: combined)
+            case .automatic(let policy):
+                let (match, coverage) = policy.evaluateCandidate(
+                    title: hit.title, snippet: hit.snippet, coveredSides: &sides
+                )
+                onTopic = match == .relevant
+                relevance = coverage
+            }
+            var content = QuickSearchRanker.comparisonText(for: hit)
+            // A title echoed with only a short label adds no independent text.
+            if case .automatic = admission, content.hasPrefix(hit.title),
+               content.count <= hit.title.count + 4 { content = "" }
             let fingerprint = WebFingerprint(
                 canonicalURL: canonical,
                 host: hit.domain,
-                title: hit.title,
-                normalizedTitle: EvidenceDeduplicator.normalizedTitle(hit.title),
-                content: comparisonText(for: hit)
+                preparedTitle: TopicFingerprint.prepare(hit.title),
+                content: content
             )
             let duplicateOf = originals.first {
-                isWebReprint(fingerprint, of: $0)
+                QuickSearchRanker.isWebReprint(fingerprint, of: $0)
             }?.canonicalURL
             if duplicateOf == nil {
-                originals.append(fingerprint)
+                switch admission {
+                case .automatic where !onTopic: break
+                default:
+                    originals.append(fingerprint)
+                    coveredSides.formUnion(sides)
+                }
             }
 
-            let combined = hit.title + " " + hit.snippet
-            let relevance = TopicFingerprint.coverage(of: query, in: combined)
-            let onTopic = TopicFingerprint.isOnTopic(combined, topic: query)
             let tier = SourceTierCatalog.info(for: hit.url).tier
-            let alreadyLocal = existingCanonicalURLs.contains(canonical)
+            let alreadyLocal = localURLs.contains(canonical)
 
-            candidates.append(QuickSearchWebCandidate(
+            return QuickSearchWebCandidate(
                 hit: hit,
                 relevance: relevance,
                 isOnTopic: onTopic,
@@ -124,9 +168,14 @@ enum QuickSearchRanker {
                 // duplicate of another web hit.
                 isExternalNew: !alreadyLocal && duplicateOf == nil,
                 duplicateOf: duplicateOf
-            ))
+            )
         }
+    }
 
+    static func orderedWebCandidates(
+        _ rows: [QuickSearchWebCandidate], maxPerDomain: Int, now: Date
+    ) -> [QuickSearchWebCandidate] {
+        var candidates = rows
         candidates.sort { lhs, rhs in
             if lhs.isOnTopic != rhs.isOnTopic { return lhs.isOnTopic }
 
@@ -139,7 +188,24 @@ enum QuickSearchRanker {
             let rhsBucket = webRelevanceBucket(rhsRelevance)
             if lhsBucket != rhsBucket { return lhsBucket > rhsBucket }
 
+            // Freshness only decides between equally relevant hits, and only in
+            // coarse buckets: an hour's difference must not beat a whole
+            // relevance step. An undated hit sorts below a dated one.
+            let lhsFreshness = freshnessBucket(lhs.hit.publishedAt, now: now)
+            let rhsFreshness = freshnessBucket(rhs.hit.publishedAt, now: now)
+            if lhsFreshness != rhsFreshness { return lhsFreshness > rhsFreshness }
+
+            // An explicitly first-party page (company, ministry, wire, primary
+            // research house) before a retelling, at equal relevance and age.
             if lhs.tier != rhs.tier { return lhs.tier.rawValue < rhs.tier.rawValue }
+
+            // Independent source: a document that is new to this list before an
+            // existing local row or a detected reprint.
+            if lhs.isExternalNew != rhs.isExternalNew { return lhs.isExternalNew }
+            if (lhs.duplicateOf == nil) != (rhs.duplicateOf == nil) {
+                return lhs.duplicateOf == nil
+            }
+
             if lhsRelevance != rhsRelevance { return lhsRelevance > rhsRelevance }
 
             let lhsProvider = SearchProviderID.failoverOrder.firstIndex(of: lhs.hit.provider) ?? 99
@@ -154,10 +220,17 @@ enum QuickSearchRanker {
         return diverse(candidates, maxPerDomain: maxPerDomain) { $0.hit.domain }
     }
 
-    /// Relevance is a share of query tokens (0…1). Fixed 0.05 buckets let a
-    /// clear relevance gap outrank site tier; inside a bucket, tier is the
-    /// next key. A bucket is a pure function of one value, so comparing two
-    /// candidates never forms the A > B > C > A cycle a dynamic epsilon can.
+    static func admitAutomaticCandidates(
+        _ candidates: [QuickSearchWebCandidate]
+    ) -> [QuickSearchWebCandidate] {
+        candidates.filter { $0.isOnTopic && $0.duplicateOf == nil }
+    }
+
+    /// Relevance is a share of the query's content tokens (0…1). Fixed 0.05
+    /// buckets let a clear relevance gap outrank freshness and source tier;
+    /// inside a bucket those keys decide. A bucket is a pure function of one
+    /// value, so comparing two candidates never forms the A > B > C > A cycle a
+    /// dynamic epsilon can.
     private static let webRelevanceBucketCount = 20.0
 
     private static func webRelevanceValue(_ relevance: Double) -> Double {
@@ -169,11 +242,25 @@ enum QuickSearchRanker {
         Int((webRelevanceValue(relevance) * webRelevanceBucketCount).rounded(.down))
     }
 
-    private struct WebFingerprint {
+    /// Coarse age buckets: same day, this week, this month, this year, older,
+    /// undated. `-1` puts an undated hit after every dated one.
+    private static func freshnessBucket(_ date: Date?, now: Date) -> Int {
+        guard let date else { return -1 }
+        let days = now.timeIntervalSince(date) / 86_400
+        switch days {
+        case ..<1: return 4
+        case ..<7: return 3
+        case ..<30: return 2
+        case ..<365: return 1
+        default: return 0
+        }
+    }
+
+    private struct WebFingerprint: Sendable {
         let canonicalURL: String
         let host: String
-        let title: String
-        let normalizedTitle: String
+        /// Title normalized and tokenized once for reprint similarity.
+        let preparedTitle: TopicFingerprint.Prepared
         /// Snippet, or Tavily's already-fetched `inlineContent`, capped so no
         /// full page is retained.
         let content: String
@@ -202,12 +289,12 @@ enum QuickSearchRanker {
         _ candidate: WebFingerprint,
         of original: WebFingerprint
     ) -> Bool {
-        let exactTitle = !candidate.normalizedTitle.isEmpty
-            && candidate.normalizedTitle == original.normalizedTitle
+        let exactTitle = !candidate.preparedTitle.normalized.isEmpty
+            && candidate.preparedTitle.normalized == original.preparedTitle.normalized
         let sameHost = !candidate.host.isEmpty && candidate.host == original.host
         let titleSimilarity = TopicFingerprint.similarity(
-            candidate.title,
-            original.title
+            candidate.preparedTitle,
+            original.preparedTitle
         )
         let contentSimilarity = EvidenceDeduplicator.jaccard(
             candidate.content,

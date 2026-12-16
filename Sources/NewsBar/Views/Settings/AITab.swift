@@ -915,6 +915,26 @@ struct AITab: View {
         }
 
         Section {
+            Picker("ai.autoSearch.consent".localized, selection: Binding(
+                get: { settings.readerAutoSearchConsent },
+                set: { settings.readerAutoSearchConsent = $0 }
+            )) {
+                if settings.readerAutoSearchConsent == .notAsked {
+                    Text("ai.autoSearch.notAsked".localized).tag(ReaderAutoSearchConsent.notAsked)
+                }
+                ForEach(ReaderAutoSearchConsent.settingsChoices, id: \.rawValue) { consent in
+                    Text("ai.autoSearch.\(consent.rawValue)".localized).tag(consent)
+                }
+            }
+            Text("ai.autoSearch.footer".localized)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            Text("ai.autoSearch.section".localized)
+        }
+
+        Section {
             VStack(alignment: .leading, spacing: 2) {
                 Toggle("ai.overview.webSupplement".localized, isOn: Binding(
                     get: { settings.aiOverviewWebSupplement },

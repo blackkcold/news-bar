@@ -65,6 +65,28 @@ enum AIQuotaSettlement: Sendable {
 struct AIChatQuota: Sendable {
     var reserve: @Sendable (AIChatRequest, Int) -> AIQuotaStore.Reservation?
     var settle: @Sendable (AIQuotaStore.Reservation, AIQuotaSettlement) -> Void
+    /// Releases a reservation when the request was cancelled or refused before
+    /// any transport attempt. The default keeps the historical
+    /// `.notDispatched` settlement so existing callers do not change.
+    var releaseBeforeDispatch: @Sendable (AIQuotaStore.Reservation) -> Void
+    /// Called at the real transport boundary, after every pre-dispatch check
+    /// and one-shot permit succeeded, immediately before the transport runs.
+    /// Dispatch counters belong here, never in settlement.
+    var didBeginDispatch: (@Sendable (AIQuotaStore.Reservation) -> Void)?
+
+    init(
+        reserve: @escaping @Sendable (AIChatRequest, Int) -> AIQuotaStore.Reservation?,
+        settle: @escaping @Sendable (AIQuotaStore.Reservation, AIQuotaSettlement) -> Void,
+        releaseBeforeDispatch: (@Sendable (AIQuotaStore.Reservation) -> Void)? = nil,
+        didBeginDispatch: (@Sendable (AIQuotaStore.Reservation) -> Void)? = nil
+    ) {
+        self.reserve = reserve
+        self.settle = settle
+        self.releaseBeforeDispatch = releaseBeforeDispatch ?? { reservation in
+            settle(reservation, .notDispatched)
+        }
+        self.didBeginDispatch = didBeginDispatch
+    }
 
     /// Production wiring: one reservation per HTTP dispatch, settled with the
     /// provider's measured usage when available.
@@ -109,8 +131,127 @@ struct AIChatQuota: Sendable {
     }
 }
 
+/// Hands out a fixed set of already-reserved dispatches to one strict
+/// automatic model run. `reserve` never calls the store's atomic reservation
+/// path again, so a pre-reserved turn cannot be double-charged. Each slot is
+/// handed out once; an actually attempted dispatch settles exactly once, and
+/// an unused slot is released only before any transport attempt.
+final class AIChatPreReservedQuotaPool: @unchecked Sendable {
+    private let store: AIQuotaStore
+    private let price: ModelPrice?
+    private let policy: AIQuotaPolicy?
+    private let lock = NSLock()
+    private var remaining: [AIQuotaStore.Reservation]
+    private var dispatched = 0
+
+    /// `price` and `policy` are optional for existing callers/tests. When both
+    /// are present, each slot is re-priced against the actual request input
+    /// and built output ceiling immediately before the real dispatch; a larger
+    /// M2 prompt/tool result is therefore covered or refused before any HTTP.
+    init(
+        reservations: [AIQuotaStore.Reservation],
+        store: AIQuotaStore,
+        price: ModelPrice? = nil,
+        policy: AIQuotaPolicy? = nil
+    ) {
+        self.store = store
+        self.price = price
+        self.policy = policy
+        self.remaining = reservations
+    }
+
+    deinit {
+        _ = releaseRemaining()
+    }
+
+    var remainingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return remaining.count
+    }
+
+    var dispatchedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return dispatched
+    }
+
+    func makeQuota() -> AIChatQuota {
+        AIChatQuota(
+            reserve: { request, outputTokens in
+                self.lock.lock()
+                guard !self.remaining.isEmpty else {
+                    self.lock.unlock()
+                    return nil
+                }
+                let reservation = self.remaining.removeFirst()
+                self.lock.unlock()
+                if let price = self.price, let policy = self.policy {
+                    let system = request.messages.filter { $0.role == .system }
+                        .map(\.content).joined(separator: "\n")
+                    let user = request.messages.filter { $0.role != .system }
+                        .map(\.content).joined(separator: "\n")
+                    let required = AICostEstimator.reserveMicros(
+                        inputTokens: AICostEstimator.estimateInputTokens(system: system, user: user),
+                        maxOutputTokens: max(1, outputTokens),
+                        price: price
+                    )
+                    guard self.store.ensureReservationCovers(
+                        reservation,
+                        requiredCostMicros: required,
+                        policy: policy
+                    ) else {
+                        _ = self.store.releaseUnused(reservation)
+                        return nil
+                    }
+                }
+                return reservation
+            },
+            settle: { reservation, outcome in
+                switch outcome {
+                case let .completed(usage, actualPrice):
+                    self.store.settle(reservation, usage: usage, price: actualPrice)
+                case .unknown:
+                    self.store.settle(reservation, usage: nil, price: nil)
+                case .notDispatched:
+                    self.store.releaseUnused(reservation)
+                }
+            },
+            releaseBeforeDispatch: { reservation in
+                _ = self.store.releaseUnused(reservation)
+            },
+            didBeginDispatch: { _ in
+                self.lock.lock()
+                self.dispatched += 1
+                self.lock.unlock()
+            }
+        )
+    }
+
+    /// Releases every slot that was never handed to a client dispatch.
+    @discardableResult
+    func releaseRemaining() -> Int {
+        lock.lock()
+        let pending = remaining
+        remaining.removeAll(keepingCapacity: false)
+        lock.unlock()
+        var released = 0
+        for reservation in pending {
+            if store.releaseUnused(reservation) { released += 1 }
+        }
+        return released
+    }
+}
+
 protocol AIChatClienting: Sendable {
     func complete(_ request: AIChatRequest) async throws -> AIChatResponse
+    /// Same as `complete`, with a one-shot permit redeemed at the real
+    /// transport boundary (after final authorization/cancellation checks and
+    /// immediately before the request leaves the device).
+    func complete(
+        _ request: AIChatRequest,
+        redeem: (@Sendable () throws -> Void)?
+    ) async throws -> AIChatResponse
     /// Incremental answer. Providers that cannot stream still satisfy this:
     /// the default implementation runs `complete` and yields one text event,
     /// so every caller has a single code path.
@@ -122,6 +263,14 @@ protocol AIChatClienting: Sendable {
 
 extension AIChatClienting {
     var price: ModelPrice? { nil }
+
+    func complete(
+        _ request: AIChatRequest,
+        redeem: (@Sendable () throws -> Void)?
+    ) async throws -> AIChatResponse {
+        try redeem?()
+        return try await complete(request)
+    }
 
     func stream(_ request: AIChatRequest) -> AsyncThrowingStream<AIChatStreamEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -161,6 +310,13 @@ struct HTTPAIChatClient: AIChatClienting {
     /// Accounting hook. When present, every actual HTTP dispatch reserves and
     /// settles on its own, so a stream fallback charges both dispatches.
     let quota: AIChatQuota?
+    /// False only for the automatic summary path: one `complete` is at most
+    /// one transport attempt, with no hidden thinking or stream fallback.
+    /// Defaults to true so every existing caller keeps its behavior.
+    let allowsHiddenRetry: Bool
+    /// Re-checks live authorization immediately before the transport is
+    /// entered. A throw releases the reservation as never dispatched.
+    let authorizeBeforeDispatch: (@Sendable () async throws -> Void)?
 
     init(
         connection: ResolvedAIConnection,
@@ -170,6 +326,8 @@ struct HTTPAIChatClient: AIChatClienting {
         thinking: AIThinkingLevel? = nil,
         timeout: TimeInterval = 60,
         quota: AIChatQuota? = nil,
+        allowsHiddenRetry: Bool = true,
+        authorizeBeforeDispatch: (@Sendable () async throws -> Void)? = nil,
         transport: @escaping Transport = { request in
             try await PrivateHTTP.data(
                 for: request,
@@ -188,6 +346,8 @@ struct HTTPAIChatClient: AIChatClienting {
         self.thinking = thinking
         self.timeout = timeout
         self.quota = quota
+        self.allowsHiddenRetry = allowsHiddenRetry
+        self.authorizeBeforeDispatch = authorizeBeforeDispatch
         self.transport = transport
         self.streamTransport = streamTransport
     }
@@ -197,25 +357,58 @@ struct HTTPAIChatClient: AIChatClienting {
     }
 
     func complete(_ request: AIChatRequest) async throws -> AIChatResponse {
-        try await perform(request, stream: false)
+        try await complete(request, redeem: nil)
+    }
+
+    func complete(
+        _ request: AIChatRequest,
+        redeem: (@Sendable () throws -> Void)?
+    ) async throws -> AIChatResponse {
+        try await perform(request, stream: false, redeem: redeem)
     }
 
     /// One HTTP dispatch, one reservation. `build` runs before the reservation
     /// so an invalid request never consumes budget. If an experimental thinking
     /// field is rejected with 400/422, retry exactly once without it; the first
     /// dispatch is already settled as unknown and the retry reserves its own.
+    ///
+    /// The final authorization check, cancellation checks and the caller's
+    /// one-shot `redeem` permit all complete before the dispatch counter starts
+    /// and before the transport closure is entered. A failure before that point
+    /// releases the reservation; anything after it settles as unknown on error.
     private func perform(
         _ request: AIChatRequest,
         stream: Bool,
         suppressThinking: Bool = false,
-        allowThinkingFallback: Bool = true
+        allowThinkingFallback: Bool = true,
+        redeem: (@Sendable () throws -> Void)? = nil
     ) async throws -> AIChatResponse {
         let built = try build(request, stream: stream, suppressThinking: suppressThinking)
         let reservation = try reserveDispatch(request, outputTokens: built.effectiveMaxTokens)
         if Task.isCancelled {
-            settleDispatch(reservation, .notDispatched)
+            releaseDispatch(reservation)
             throw CancellationError()
         }
+        do {
+            try await authorizeBeforeDispatch?()
+        } catch {
+            // The transport has not been entered: this attempt is not charged.
+            releaseDispatch(reservation)
+            throw error
+        }
+        if Task.isCancelled {
+            releaseDispatch(reservation)
+            throw CancellationError()
+        }
+        do {
+            try redeem?()
+        } catch {
+            releaseDispatch(reservation)
+            throw error
+        }
+        // From here on the attempt is dispatched: no suspension or release
+        // between the one-shot permit, the dispatch counter and the transport.
+        markDispatchBegan(reservation)
         do {
             let (data, response) = try await send(built.request)
             try Self.validate(response)
@@ -230,7 +423,8 @@ struct HTTPAIChatClient: AIChatClienting {
             // The request left the device: the provider may bill it even when
             // it answered with an error, so the ceiling stays and is flagged.
             settleDispatch(reservation, .unknown)
-            if allowThinkingFallback,
+            if allowsHiddenRetry,
+               allowThinkingFallback,
                built.sentThinkingField,
                let chatError = error as? AIChatError,
                case .server(let status) = chatError,
@@ -239,7 +433,8 @@ struct HTTPAIChatClient: AIChatClienting {
                     request,
                     stream: stream,
                     suppressThinking: true,
-                    allowThinkingFallback: false
+                    allowThinkingFallback: false,
+                    redeem: redeem
                 )
             }
             throw error
@@ -263,6 +458,16 @@ struct HTTPAIChatClient: AIChatClienting {
         quota.settle(reservation, outcome)
     }
 
+    private func releaseDispatch(_ reservation: AIQuotaStore.Reservation?) {
+        guard let reservation, let quota else { return }
+        quota.releaseBeforeDispatch(reservation)
+    }
+
+    private func markDispatchBegan(_ reservation: AIQuotaStore.Reservation?) {
+        guard let reservation, let quota else { return }
+        quota.didBeginDispatch?(reservation)
+    }
+
     // MARK: - Streaming
 
     func stream(_ request: AIChatRequest) -> AsyncThrowingStream<AIChatStreamEvent, Error> {
@@ -278,10 +483,23 @@ struct HTTPAIChatClient: AIChatClienting {
                     return
                 }
                 if Task.isCancelled {
-                    settleDispatch(reservation, .notDispatched)
+                    releaseDispatch(reservation)
                     continuation.finish(throwing: CancellationError())
                     return
                 }
+                do {
+                    try await authorizeBeforeDispatch?()
+                } catch {
+                    releaseDispatch(reservation)
+                    continuation.finish(throwing: error)
+                    return
+                }
+                if Task.isCancelled {
+                    releaseDispatch(reservation)
+                    continuation.finish(throwing: CancellationError())
+                    return
+                }
+                markDispatchBegan(reservation)
                 do {
                     let (chunks, response) = try await streamTransport(built.request)
                     do {
@@ -291,7 +509,8 @@ struct HTTPAIChatClient: AIChatClienting {
                         // cost is unknown. A fallback is a second, separately
                         // reserved dispatch.
                         settleDispatch(reservation, .unknown)
-                        guard Self.allowsNonStreamingFallback(error) else { throw error }
+                        guard allowsHiddenRetry,
+                              Self.allowsNonStreamingFallback(error) else { throw error }
                         // If the streamed request carried an experimental
                         // thinking field, the non-streaming fallback skips it
                         // directly; retrying it first would buy a third dispatch.

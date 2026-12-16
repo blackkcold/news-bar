@@ -6,9 +6,10 @@
 
 ```bash
 bash scripts/agent-test.sh --tier headless   # 默认；不开窗口
+bash scripts/agent-test.sh --tier search     # 阅读搜索全套：QuickSearch/ReaderAutoSearch/ReaderSearch 类族、侧栏渲染与输入框
 bash scripts/agent-test.sh --tier render     # 离屏快照
 bash scripts/agent-test.sh --tier launch     # 同步入口 / 主 actor 探针
-bash scripts/agent-test.sh --tier all        # 全量 swift test + render + launch
+bash scripts/agent-test.sh --tier all        # 一次完整 swift test + headless CLI + render-reader + launch-probe
 bash scripts/agent-test.sh --tier all --json # 机器可读报告
 ```
 
@@ -19,11 +20,20 @@ bash scripts/agent-test.sh --tier all --json # 机器可读报告
 | 层 | 内容 | 是否开窗口 | 是否碰运行实例 |
 |---|---|---|---|
 | `headless` | `AgentHeadlessTests`、评论解析/缓存/控制器、Feed 过滤；`NewsBarAgent check / store-summary / doctor / reader-tabs`；`newsbarctl recommend summary` 契约检查 | 否 | 否 |
+| `search` | 单一筛选入口覆盖 `QuickSearch`、`ReaderAutoSearch`、`ReaderSearch` 类族（Rows/Feedback/RunOnly/Delivery/Adapter/Harness/Probe 等）、`ReaderAuxiliaryRailRenderingTests` 与原搜索提供商测试；直接由 `swift test` 构建，无前置 `swift build` | 仅离屏，不 makeKey | 否 |
 | `render` | `FollowingReaderRenderingTests`、`WeiboMonitorRenderingTests` 的离屏快照；`render-reader` 三张 | 仅离屏，不 makeKey | 否 |
 | `launch` | `--launch-probe`：进入 AppKit run loop，并断言主 actor 任务能执行 | 不显示窗口，`.prohibited` | 否 |
-| `all` | 完整 `swift test` + headless + render + launch | 仅离屏 | 否 |
+| `all` | 完整 `swift test` 仅执行一次（不再重跑 search/headless/render 的筛选 XCTest）；headless CLI、`render-reader` 与 `launch-probe` 真实验证全部保留 | 仅离屏 | 否 |
 
 `NEWSBAR_TEST_HEADLESS=1` 会跳过唯一需要 key window 的 AX 树测试，避免抢焦点。`launch` 是 v3.4.0 主 actor 饿死事故的回归门禁：v3.4.0 的 async 入口会让探针只写出 `enteredRun`、缺少 `mainActorTask`，45 秒后超时失败。
+
+筛选式测试必须有非零 XCTest 执行数，空匹配按失败处理（兼容 `Executed 1 test` 与 `Executed N tests` 两种摘要）；脚本构建步骤失败后会停止后续步骤，禁止拿过期二进制继续跑出连锁失败。每次运行使用唯一日志目录；`--json` 模式下进度与失败尾部输出到 stderr，stdout 只写最后单个可解析 JSON。
+
+**编译不等于运行。** 改动合并后开发阶段以一次 `swift build --disable-automatic-resolution --build-tests` 作为编译/测试目标检查为准；它不执行任何测试。需要时再显式运行对应 `--tier` 或单条 `swift test --filter`，不要为“确认编译”重复跑筛选组或全量。编译通过不能代替 `search`，也不能证明候选词窗口、点击手感或真实模型回答的质量。
+
+## AI Core 可选本地接入
+
+未设置 `NEWSBAR_AI_CORE_PATH` 时使用应用内置路径，不需要 Python 或常驻服务。显式设置有效的本机 AI Core 检出目录（环境变量或相对路径，不要把绝对个人路径写入仓库或文档）时，SwiftPM 接入本地 `AICoreSearch` 产品并在编译期启用单一模型循环及真实 H2 阶段；联网补查、原生工具、独立句增量与逐句发布仍保持关闭。该可选路径只说明编译接入方式，不代表相关能力已经测试或启用。
 
 ## Agent CLI
 

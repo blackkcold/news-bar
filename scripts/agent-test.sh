@@ -14,15 +14,20 @@ NO_BUILD=0
 
 usage() {
     cat <<'TEXT'
-Usage: scripts/agent-test.sh [--tier headless|render|launch|all] [--json] [--no-build]
+Usage: scripts/agent-test.sh [--tier headless|search|render|launch|all] [--json] [--no-build]
 
   headless   Logic + parser + cache + controller tests and CLI checks.
              Opens no window. This is the default.
+  search     The reader-search suite: QuickSearch, ReaderAutoSearch and the
+             ReaderSearch class family, plus the related reader rail rendering
+             and search provider tests. Windows stay off-screen and are never
+             made key. No pre-build step is run; swift test builds itself.
   render     Reader/monitor snapshots plus the off-screen render-reader.
              Windows stay off-screen and are never made key.
   launch     Runs the packaged app entry through --launch-probe and proves the
              main actor is still schedulable while AppKit's run loop runs.
-  all        Full swift test suite plus render and launch checks.
+  all        Full swift test suite once, plus the headless CLI, render-reader
+             and launch-probe checks (no repeated filtered XCTest groups).
 
   --json     Print one JSON report at the end.
   --no-build Skip the initial swift build and use .build/debug/NewsBar as is.
@@ -58,7 +63,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$TIER" in
-    headless|render|launch|all) ;;
+    headless|search|render|launch|all) ;;
     *)
         echo "Unknown tier: $TIER" >&2
         usage
@@ -66,13 +71,21 @@ case "$TIER" in
         ;;
 esac
 
+# In --json mode stdout is reserved for the single final JSON document.
+# Keep a duplicate of the original stdout on fd 3 and route all progress,
+# warnings and failure tails to stderr.
+if [[ "$JSON" -eq 1 ]]; then
+    exec 3>&1
+    exec 1>&2
+fi
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
-LOG_DIR="$PROJECT_DIR/.build/agent-test/$STAMP"
+mkdir -p "$PROJECT_DIR/.build/agent-test"
+LOG_DIR="$(mktemp -d "$PROJECT_DIR/.build/agent-test/${STAMP}-XXXXXX")"
 STEPS_FILE="$LOG_DIR/steps.tsv"
 BIN="$PROJECT_DIR/.build/debug/NewsBar"
 AGENT_BIN="$PROJECT_DIR/.build/debug/NewsBarAgent"
 FIXTURE="$PROJECT_DIR/Tests/NewsBarHeadlessTests/Fixtures/reader.json"
-mkdir -p "$LOG_DIR"
 : > "$STEPS_FILE"
 
 # Isolate any agent queue. The v3.4.1 app no longer exposes --agent; the
@@ -86,16 +99,12 @@ echo "NewsBar instances running: $RUNNING (left untouched)"
 
 FAILED=0
 
-run_step() {
+record_step() {
     local name="$1"
-    shift
-    local log="$LOG_DIR/$name.log"
-    local status=0
-    local tests=""
+    local status="$2"
+    local tests="$3"
+    local log="$4"
 
-    echo "▶ $name"
-    "$@" >"$log" 2>&1 || status=$?
-    tests="$(grep -Eo 'Executed [0-9]+ tests' "$log" | tail -1 | grep -Eo '[0-9]+' || true)"
     printf '%s\t%d\t%s\t%s\n' "$name" "$status" "$tests" "$log" >>"$STEPS_FILE"
 
     if [[ "$status" -ne 0 ]]; then
@@ -111,15 +120,62 @@ run_step() {
     fi
 }
 
-if [[ "$NO_BUILD" -eq 0 ]]; then
+run_step() {
+    local name="$1"
+    shift
+    local log="$LOG_DIR/$name.log"
+    local status=0
+    local tests=""
+
+    echo "▶ $name"
+    "$@" >"$log" 2>&1 || status=$?
+    tests="$(grep -Eo 'Executed [0-9]+ tests?' "$log" | tail -1 | grep -Eo '[0-9]+' || true)"
+    record_step "$name" "$status" "$tests" "$log"
+}
+
+run_test_step() {
+    local name="$1"
+    shift
+    local log="$LOG_DIR/$name.log"
+    local status=0
+    local tests=""
+
+    echo "▶ $name"
+    "$@" >"$log" 2>&1 || status=$?
+    tests="$(grep -Eo 'Executed [0-9]+ tests?' "$log" | tail -1 | grep -Eo '[0-9]+' || true)"
+    if [[ "$status" -eq 0 && ( -z "$tests" || "$tests" -eq 0 ) ]]; then
+        echo "No XCTest cases executed: the filter matched nothing or the runner emitted no test summary." >>"$log"
+        status=1
+    fi
+    record_step "$name" "$status" "$tests" "$log"
+}
+
+BUILD_FAILED=0
+if [[ "$TIER" != "search" && "$NO_BUILD" -eq 0 ]]; then
     run_step build swift build
+    if [[ "$FAILED" -ne 0 ]]; then
+        BUILD_FAILED=1
+        echo "Build failed; skipping remaining steps so stale binaries cannot produce cascading failures." >&2
+    fi
 fi
 
 HEADLESS_FILTER='AgentHeadlessTests|WeiboCommentControllerTests|WeiboCommentCacheTests|WeiboCommentParserTests|FollowingFeedModelTests|WeiboCommentServiceTests'
+SEARCH_FILTER='QuickSearch|ReaderAutoSearch|ReaderSearch|ReaderAuxiliaryRailRenderingTests|SearchFailoverTests|ManualSearchGatewayTests|AISearchTests'
 RENDER_FILTER='FollowingReaderRenderingTests|WeiboMonitorRenderingTests'
 
+if [[ "$BUILD_FAILED" -eq 0 ]]; then
+
+if [[ "$TIER" == "search" ]]; then
+    # Everything the reader search touches: ranking, web relevance, the
+    # auto-search session budget, the ReaderSearch class family and the real
+    # NSSearchField input path. swift test builds its own targets.
+    run_test_step search-tests swift test --filter "$SEARCH_FILTER"
+fi
+
 if [[ "$TIER" == "headless" || "$TIER" == "all" ]]; then
-    run_step headless-tests swift test --filter "$HEADLESS_FILTER"
+    if [[ "$TIER" == "headless" ]]; then
+        run_test_step headless-tests swift test --filter "$HEADLESS_FILTER"
+    fi
     run_step agent-check "$AGENT_BIN" check
     run_step agent-store-summary "$AGENT_BIN" store-summary
     run_step agent-doctor "$AGENT_BIN" doctor
@@ -128,7 +184,9 @@ if [[ "$TIER" == "headless" || "$TIER" == "all" ]]; then
 fi
 
 if [[ "$TIER" == "render" || "$TIER" == "all" ]]; then
-    run_step render-tests swift test --filter "$RENDER_FILTER"
+    if [[ "$TIER" == "render" ]]; then
+        run_test_step render-tests swift test --filter "$RENDER_FILTER"
+    fi
     run_step render-modern "$AGENT_BIN" render-reader "$FIXTURE" \
         --out "$LOG_DIR/reader-modern-zh.png"
     run_step render-retro "$AGENT_BIN" render-reader "$FIXTURE" \
@@ -147,11 +205,13 @@ if [[ "$TIER" == "launch" || "$TIER" == "all" ]]; then
 fi
 
 if [[ "$TIER" == "all" ]]; then
-    run_step full-tests swift test
+    run_test_step full-tests swift test
+fi
+
 fi
 
 if [[ "$JSON" -eq 1 ]]; then
-    python3 - "$TIER" "$FAILED" "$RUNNING" "$STEPS_FILE" "$LOG_DIR" <<'PY'
+    python3 - "$TIER" "$FAILED" "$RUNNING" "$STEPS_FILE" "$LOG_DIR" <<'PY' >&3
 import json
 import sys
 

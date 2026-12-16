@@ -130,6 +130,7 @@ struct ReaderContentView: View {
     @State private var explainModel = SelectionExplainModel()
     @State private var searchModel = AISearchPanelModel()
     @State private var quickSearchModel = QuickSearchModel()
+    @State private var autoSearchSession = ReaderAutoSearchSessionModel()
     @State private var auxiliary = ReaderAuxiliaryModel()
     @State private var archiveController = AISearchArchiveController.shared
     @State private var browserData = BrowserDataController.shared
@@ -241,6 +242,7 @@ struct ReaderContentView: View {
             auxiliary: auxiliary,
             searchModel: searchModel,
             quickSearchModel: quickSearchModel,
+            autoSearchModel: autoSearchSession,
             archiveController: archiveController,
             activeNewsItems: activeNewsItems,
             readingHistory: browserData.history,
@@ -444,6 +446,11 @@ struct ReaderContentView: View {
         }
         .onAppear {
             updateResearchReadingContext()
+            // The search session lives with this reader tab, not with the
+            // collapsed rail. Hand it the current page's privacy state and
+            // re-check the environment before any preserved result is shown.
+            autoSearchSession.updatePagePrivacy(model.request.privateSession)
+            autoSearchSession.revalidateEnvironment()
             searchModel.pageContextProvider = { [model] in
                 if let document = model.readerModeDocument {
                     return AISearchPageContext(url: document.url, title: document.title, text: document.plainText)
@@ -494,6 +501,9 @@ struct ReaderContentView: View {
             guard let request else { return }
             closeAuxiliary()
             explainModel.explain(request.text, settings: settings)
+        }
+        .onChange(of: model.request.privateSession) { _, isPrivate in
+            autoSearchSession.updatePagePrivacy(isPrivate)
         }
         .onChange(of: model.currentURL) { oldURL, newURL in
             // A fragment-only jump is the same document; closing the rail there

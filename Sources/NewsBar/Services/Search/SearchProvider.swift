@@ -32,8 +32,14 @@ struct SearchRouterConfiguration: Sendable, Equatable {
 
 enum SearchHTTP {
     static let transport: SearchHTTPTransport = { request in
-        try await PrivateHTTP.data(
-            for: request,
+        var outbound = request
+        // PrivateHTTP already uses an ephemeral, cache-less session; also make
+        // the per-request intent explicit so a custom URLSession/protocol
+        // cannot serve or store a system-cached response.
+        outbound.cachePolicy = .reloadIgnoringLocalCacheData
+        outbound.httpShouldHandleCookies = false
+        return try await PrivateHTTP.data(
+            for: outbound,
             maxBytes: PrivateHTTP.defaultMaxBytes,
             timeout: 20
         )

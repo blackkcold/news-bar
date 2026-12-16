@@ -466,6 +466,32 @@ final class AppSettings {
         didSet { TestIsolation.defaults.set(aiSearchUseWeb, forKey: "aiSearchUseWeb") }
     }
 
+    /// Explicit consent for the reader side window's automatic web
+    /// enhancement. Defaults to `notAsked`: a configured key or the older AI
+    /// search privacy acknowledgement is never treated as consent.
+    var readerAutoSearchConsent: ReaderAutoSearchConsent {
+        didSet {
+            TestIsolation.defaults.set(
+                readerAutoSearchConsent.rawValue,
+                forKey: "readerAutoSearchConsent"
+            )
+            if oldValue != readerAutoSearchConsent {
+                readerAutoSearchConsentEpoch &+= 1
+            }
+        }
+    }
+
+    /// Monotonic consent epoch. Granting again after a revocation produces a
+    /// new epoch, so an older run can never resume under the restored grant.
+    private(set) var readerAutoSearchConsentEpoch: Int {
+        didSet {
+            TestIsolation.defaults.set(
+                readerAutoSearchConsentEpoch,
+                forKey: "readerAutoSearchConsentEpoch"
+            )
+        }
+    }
+
     /// Selected-text look-up mode. Offline by default; see SelectionWebMode.
     var selectionWebMode: SelectionWebMode {
         didSet { TestIsolation.defaults.set(selectionWebMode.rawValue, forKey: "selectionWebMode") }
@@ -958,6 +984,10 @@ final class AppSettings {
         }
         self.aiSearchEnabled = defaults.boolIfPresent(forKey: "aiSearchEnabled") ?? true
         self.aiSearchUseWeb = defaults.boolIfPresent(forKey: "aiSearchUseWeb") ?? true
+        self.readerAutoSearchConsentEpoch = defaults.integerIfPresent(forKey: "readerAutoSearchConsentEpoch") ?? 0
+        self.readerAutoSearchConsent = ReaderAutoSearchConsent(
+            rawValue: defaults.stringIfPresent(forKey: "readerAutoSearchConsent") ?? ""
+        ) ?? .notAsked
         self.selectionWebMode = SelectionWebMode(
             rawValue: defaults.stringIfPresent(forKey: "selectionWebMode") ?? ""
         ) ?? .offline

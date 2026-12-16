@@ -1,5 +1,52 @@
 // swift-tools-version:5.9
+import Foundation
 import PackageDescription
+
+// Optional local AI Core development wiring (N1/N2).
+//
+// The default manifest has no AI Core dependency and compiles the built-in
+// bridge. Setting NEWSBAR_AI_CORE_PATH to an ai-core checkout adds the local
+// SwiftPM package, its AICoreSearch product, and an explicit compile-time
+// define to the app and test targets that need it. The define is authoritative:
+// a stale AICoreSearch module left in the same .build directory cannot activate
+// the integration when the environment variable is absent, and a set variable
+// with a missing checkout fails the manifest loudly instead of silently falling
+// back. No remote version is invented and Sparkle stays pinned/unchanged.
+let rawAICorePath = ProcessInfo.processInfo.environment["NEWSBAR_AI_CORE_PATH"]?
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+let localAICorePath: String?
+if let rawAICorePath, !rawAICorePath.isEmpty {
+    let expanded = (rawAICorePath as NSString).expandingTildeInPath
+    let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let resolved = expanded.hasPrefix("/")
+        ? URL(fileURLWithPath: expanded).standardized.path
+        : packageRoot.appendingPathComponent(expanded).standardized.path
+    let manifestPath = URL(fileURLWithPath: resolved)
+        .appendingPathComponent("Package.swift")
+        .path
+    guard FileManager.default.fileExists(atPath: manifestPath) else {
+        fatalError(
+            "NEWSBAR_AI_CORE_PATH is set to '\(rawAICorePath)' (resolved to '\(resolved)') "
+                + "but no Package.swift exists there. Point it at the local ai-core checkout "
+                + "or unset it for the default build."
+        )
+    }
+    localAICorePath = resolved
+} else {
+    localAICorePath = nil
+}
+let aiCoreDependencies: [Package.Dependency] = localAICorePath.map { path -> [Package.Dependency] in
+    [.package(name: "AICoreSearch", path: path)]
+} ?? []
+let aiCoreProduct: [Target.Dependency] = localAICorePath == nil
+    ? []
+    : [.product(name: "AICoreSearch", package: "AICoreSearch")]
+// Always emit one of two distinct settings so switching between local
+// integration and the default build changes the compile command signature and
+// cannot reuse the other mode's cached Swift module from the same .build path.
+let aiCoreSwiftSettings: [SwiftSetting] = localAICorePath == nil
+    ? [.define("NEWSBAR_AI_CORE_LEGACY")]
+    : [.define("NEWSBAR_AI_CORE")]
 
 let package = Package(
     name: "NewsBar",
@@ -13,7 +60,7 @@ let package = Package(
         // Sparkle 2 drives in-place updates: appcast discovery, EdDSA
         // verification, delta application and the standard update UI.
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
-    ],
+    ] + aiCoreDependencies,
     targets: [
         .systemLibrary(name: "CSQLite", path: "Sources/CSQLite"),
         .target(
@@ -32,9 +79,15 @@ let package = Package(
         // `NewsBar` preserves @testable imports and the resource bundle name.
         .target(
             name: "NewsBar",
-            dependencies: ["CSQLite", "NewsBarAgentProtocol", "NewsBarCore", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: [
+                "CSQLite",
+                "NewsBarAgentProtocol",
+                "NewsBarCore",
+                .product(name: "Sparkle", package: "Sparkle"),
+            ] + aiCoreProduct,
             path: "Sources/NewsBar",
-            resources: [.process("Resources")]
+            resources: [.process("Resources")],
+            swiftSettings: aiCoreSwiftSettings
         ),
         .executableTarget(
             name: "NewsBarMain",
@@ -64,11 +117,12 @@ let package = Package(
         ),
         .testTarget(
             name: "NewsBarTests",
-            dependencies: ["NewsBar", "NewsBarAgentProtocol", "NewsBarCore"],
+            dependencies: ["NewsBar", "NewsBarAgentProtocol", "NewsBarCore"] + aiCoreProduct,
             path: "Tests/NewsBarTests",
             // Tests read these from #filePath; excluding them from the bundle
             // keeps the build free of "unhandled resource" warnings.
-            exclude: ["Fixtures"]
+            exclude: ["Fixtures"],
+            swiftSettings: aiCoreSwiftSettings
         ),
         // Pure Core checks for query normalization and scoring. No app target,
         // resources or WebKit is linked.
@@ -83,9 +137,10 @@ let package = Package(
         // suite by accident.
         .testTarget(
             name: "NewsBarHeadlessTests",
-            dependencies: ["NewsBar", "NewsBarCore"],
+            dependencies: ["NewsBar", "NewsBarCore"] + aiCoreProduct,
             path: "Tests/NewsBarHeadlessTests",
-            exclude: ["Fixtures"]
+            exclude: ["Fixtures"],
+            swiftSettings: aiCoreSwiftSettings
         ),
     ]
 )
