@@ -84,6 +84,8 @@ private func harnessDependencies(
     summarize: @escaping @Sendable (AIChatRequest) async throws -> AIChatResponse,
     searchCalls: HarnessLockedCounter? = nil,
     readCalls: HarnessLockedCounter? = nil,
+    hitTitle: String = "iPhone 17 销量周报",
+    hitSnippet: String = "iPhone 17 销量 数据",
     read: @escaping ReaderAutoSearchPageReader.ReadHandler = { hit in
         .document(
             ResearchDocument(
@@ -106,8 +108,8 @@ private func harnessDependencies(
                 hits: [
                     SearchHit(
                         url: "https://harness.example/story/1",
-                        title: "iPhone 17 销量周报",
-                        snippet: "iPhone 17 销量 数据",
+                        title: hitTitle,
+                        snippet: hitSnippet,
                         provider: .tavily,
                         providerRank: 1
                     ),
@@ -434,6 +436,165 @@ final class ReaderSearchHarnessAdapterTests: XCTestCase {
         XCTAssertEqual(modelCalls.current, 2)
         XCTAssertEqual(searchCalls.current, searchesBefore, "frozen retry must not search again")
         XCTAssertEqual(readCalls.current, readsBefore, "frozen retry must not read pages again")
+    }
+
+    func testSubjectMismatchContentRejectionIsNoInsightAndNeverConnectionFailure() async throws {
+        let modelCalls = HarnessLockedCounter()
+        let quote = "苹果 AI 的竞品宣布延期，原因是语音模块仍在测试。"
+        let body = "苹果 AI 公开了进展。"
+            + quote
+            + String(repeating: " 补充说明。", count: 80)
+        let json = """
+        {"points":[{"text":"苹果 AI 竞品宣布延期，原因是语音模块仍在测试。","evidence":[{"index":1,"quote":"\(quote)"}]}],"conflicts":[]}
+        """
+        let deps = harnessDependencies(
+            summarize: { _ in
+                modelCalls.increment()
+                return AIChatResponse(text: json, truncated: false)
+            },
+            hitTitle: "苹果 AI 延期报道",
+            hitSnippet: "苹果 AI 竞品延期 语音模块",
+            read: { hit in
+                .document(
+                    ResearchDocument(
+                        url: hit.url,
+                        title: "苹果 AI 延期报道",
+                        text: body,
+                        source: .direct
+                    )
+                )
+            }
+        )
+        let service = ReaderAutoSearchService(dependencies: deps)
+        var events: [ReaderAutoSearchEvent] = []
+        for await event in service.run(
+            query: "苹果 AI 为什么延期？",
+            runID: UUID(),
+            onDelivery: { _ in }
+        ) {
+            events.append(event)
+        }
+
+        XCTAssertEqual(modelCalls.current, 1)
+        XCTAssertFalse(events.contains { event in
+            if case .summary = event { return true }
+            return false
+        })
+        guard case .ended(.completed(let completion)) = events.last else {
+            return XCTFail("outer stream must end with diagnostics")
+        }
+        XCTAssertFalse(completion.producedSummary)
+        XCTAssertEqual(completion.diagnostics.summaryDispatches, 1)
+        XCTAssertEqual(completion.diagnostics.summaryOutcome, .noInsight)
+        XCTAssertNil(completion.diagnostics.summaryFailure)
+        XCTAssertEqual(completion.diagnostics.reason, .subjectMismatch)
+        XCTAssertTrue(completion.diagnostics.notes.contains(.noIncrement))
+
+        var input = ReaderSearchFeedback.Input()
+        input.phase = .completed
+        input.hasWebRows = true
+        input.isQuestion = true
+        input.reason = completion.diagnostics.reason
+        input.notes = completion.diagnostics.notes
+        input.outcome = completion.diagnostics.summaryOutcome
+        XCTAssertEqual(ReaderSearchFeedback.resolve(input), .notice(.textMismatch, nil))
+        XCTAssertNotEqual(
+            ReaderSearchFeedback.resolve(input),
+            .notice(.summaryConnectionFailed, nil)
+        )
+    }
+
+    func testUnsupportedDetailContentRejectionIsNoInsightAndNotConnectionFailure() async throws {
+        let modelCalls = HarnessLockedCounter()
+        let quote = "苹果 AI 语音功能延期的原因是多语言识别测试尚未完成，文字工具仍按原计划开放。"
+        let point = "语音功能延期，是因为多语言识别测试尚未完成。文字工具不受影响，仍按原计划开放。"
+        let body = quote + String(repeating: " 补充说明。", count: 80)
+        let json = """
+        {"points":[{"text":"\(point)","evidence":[{"index":1,"quote":"\(quote)"}]}],"conflicts":[]}
+        """
+        let deps = harnessDependencies(
+            summarize: { _ in
+                modelCalls.increment()
+                return AIChatResponse(text: json, truncated: false)
+            },
+            hitTitle: "苹果 AI 语音功能延期",
+            hitSnippet: "苹果 AI 语音功能 多语言识别测试",
+            read: { hit in
+                .document(
+                    ResearchDocument(
+                        url: hit.url,
+                        title: "苹果 AI 语音功能延期",
+                        text: body,
+                        source: .direct
+                    )
+                )
+            }
+        )
+        let service = ReaderAutoSearchService(dependencies: deps)
+        var events: [ReaderAutoSearchEvent] = []
+        for await event in service.run(
+            query: "苹果 AI",
+            runID: UUID(),
+            onDelivery: { _ in }
+        ) {
+            events.append(event)
+        }
+
+        XCTAssertEqual(modelCalls.current, 1)
+        XCTAssertFalse(events.contains { event in
+            if case .summary = event { return true }
+            return false
+        })
+        guard case .ended(.completed(let completion)) = events.last else {
+            return XCTFail("outer stream must end with diagnostics")
+        }
+        XCTAssertFalse(completion.producedSummary)
+        XCTAssertEqual(completion.diagnostics.summaryDispatches, 1)
+        XCTAssertEqual(completion.diagnostics.summaryOutcome, .noInsight)
+        XCTAssertNil(completion.diagnostics.summaryFailure)
+        XCTAssertEqual(completion.diagnostics.reason, .unsupportedDetail)
+        XCTAssertTrue(completion.diagnostics.notes.contains(.noIncrement))
+
+        var input = ReaderSearchFeedback.Input()
+        input.phase = .completed
+        input.hasWebRows = true
+        input.isQuestion = false
+        input.reason = completion.diagnostics.reason
+        input.notes = completion.diagnostics.notes
+        input.outcome = completion.diagnostics.summaryOutcome
+        XCTAssertEqual(ReaderSearchFeedback.resolve(input), .none)
+        XCTAssertNotEqual(
+            ReaderSearchFeedback.resolve(input),
+            .notice(.summaryConnectionFailed, nil)
+        )
+    }
+
+    func testTransportFailureStillClassifiesAsTransport() async throws {
+        let modelCalls = HarnessLockedCounter()
+        let deps = harnessDependencies(summarize: { _ in
+            modelCalls.increment()
+            throw AIChatError.transport("simulated transport failure")
+        })
+        let service = ReaderAutoSearchService(dependencies: deps)
+        var events: [ReaderAutoSearchEvent] = []
+        for await event in service.run(
+            query: "iPhone 17 销量",
+            runID: UUID(),
+            onDelivery: { _ in }
+        ) {
+            events.append(event)
+        }
+
+        XCTAssertEqual(modelCalls.current, 1)
+        guard case .ended(.completed(let completion)) = events.last else {
+            return XCTFail("outer stream must end with diagnostics")
+        }
+        XCTAssertFalse(completion.producedSummary)
+        XCTAssertEqual(completion.diagnostics.summaryDispatches, 1)
+        XCTAssertEqual(completion.diagnostics.summaryOutcome, .transport)
+        XCTAssertEqual(completion.diagnostics.summaryFailure?.outcome, .transport)
+        XCTAssertEqual(completion.diagnostics.summaryFailure?.code, "transport")
+        XCTAssertTrue(completion.diagnostics.notes.contains(.summaryFailed))
     }
 }
 

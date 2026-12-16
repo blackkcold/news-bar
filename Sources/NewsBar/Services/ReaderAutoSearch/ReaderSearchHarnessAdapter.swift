@@ -1869,7 +1869,7 @@ private enum ReaderSearchHarnessImplementation {
             || (validation.points.isEmpty
                 && (notes.contains(.noIncrement) || notes.contains(.metricMismatch))) {
             return .rejected(
-                SearchEndReason(validation.reason?.rawValue ?? "noInsight"),
+                .noInsight,
                 validation.reason?.rawValue ?? "noInsight"
             )
         }
@@ -2542,12 +2542,15 @@ private enum ReaderSearchHarnessImplementation {
             return outcome
         }
         guard let ended = endedPayload else {
-            outcome.outcome = .transport
+            let record = state.validationRecordValue()
+            outcome.outcome = .validation
             outcome.failure = ReaderAutoSearchSummaryFailure(
-                outcome: .transport,
-                code: "request_failed"
+                outcome: .validation,
+                code: "protocol"
             )
-            outcome.notes = [.summaryFailed]
+            outcome.notes = record?.notes.filter { $0 != .summaryFailed }
+                ?? [.insufficientEvidence]
+            outcome.reason = record?.validation.reason
             return outcome
         }
         let detail = ended.detail ?? ""
@@ -2647,12 +2650,15 @@ private enum ReaderSearchHarnessImplementation {
         case .cancelled:
             outcome.cancelled = true
         default:
-            outcome.outcome = .transport
+            let record = state.validationRecordValue()
+            outcome.outcome = .validation
             outcome.failure = ReaderAutoSearchSummaryFailure(
-                outcome: .transport,
-                code: "request_failed"
+                outcome: .validation,
+                code: "validation"
             )
-            outcome.notes = [.summaryFailed]
+            outcome.notes = record?.notes.filter { $0 != .summaryFailed }
+                ?? [.insufficientEvidence]
+            outcome.reason = record?.validation.reason
         }
         return outcome
     }
