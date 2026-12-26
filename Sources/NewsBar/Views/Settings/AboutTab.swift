@@ -95,7 +95,7 @@ struct AboutTab: View {
             Section {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("© 2024-2026 blackkcold & contributors")
-                    Text("MIT License — Free & Open Source")
+                    Text("MITNC-1.0 — Source-Available")
                     Text("Swift 5.9 · SwiftUI · macOS 15.0+")
                     Text("about.keywords".localized)
                 }

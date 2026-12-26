@@ -14,13 +14,13 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Swift-5.9-orange" alt="Swift 5.9">
   <img src="https://img.shields.io/badge/macOS-15.0%2B-blue" alt="macOS 15.0+">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-green" alt="MITNC-1.0 License">
   <img src="https://img.shields.io/badge/Platforms-macOS-lightgrey" alt="Platforms: macOS">
 </p>
 
 **NewsBar** 是一款基於 SwiftUI 的**原生 macOS 選單列 / 狀態列新聞應用**。它將**微博熱搜**、**B站熱搜**與**你自己的 RSS 訂閱源**匯聚到一個安靜、一目瞭然的選單列面板中。可選**AI 智慧摘要**將一天的資訊噪音整理成帶引用的精讀簡報。
 
-零依賴。純 Swift。免費開源（MIT）。
+零依賴。純 Swift。免費、原始碼可用（MITNC-1.0）。
 
 ---
 
@@ -169,7 +169,7 @@ Sources/NewsBar/
 
 ## 🔍 關鍵字
 
-`macOS 選單列應用` · `狀態列應用` · `選單列新聞` · `新聞聚合器` · `SwiftUI` · `Swift` · `原生 macOS 應用` · `AI 摘要` · `微博熱搜` · `B站熱搜` · `RSS 閱讀器` · `RSS 聚合` · `熱搜話題` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `選單列` · `開源`
+`macOS 選單列應用` · `狀態列應用` · `選單列新聞` · `新聞聚合器` · `SwiftUI` · `Swift` · `原生 macOS 應用` · `AI 摘要` · `微博熱搜` · `B站熱搜` · `RSS 閱讀器` · `RSS 聚合` · `熱搜話題` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `選單列` · `原始碼可用`
 
 ---
 
@@ -187,7 +187,9 @@ Sources/NewsBar/
 
 ## 📄 授權
 
-MIT © 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
+本儲存庫原創專案內容採用 [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`），屬於原始碼可用（source-available），並非 OSI 認可的開源授權。歷史版本與第三方或獨立授權素材保留原有授權。
+
+© 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
 詳見 [LICENSE](LICENSE)。
 
 ---

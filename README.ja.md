@@ -14,13 +14,13 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Swift-5.9-orange" alt="Swift 5.9">
   <img src="https://img.shields.io/badge/macOS-15.0%2B-blue" alt="macOS 15.0+">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-green" alt="MITNC-1.0 License">
   <img src="https://img.shields.io/badge/Platforms-macOS-lightgrey" alt="Platforms: macOS">
 </p>
 
 **NewsBar** は SwiftUI で作られた**ネイティブ macOS メニューバー / ステータスバーニュースアプリ**です。**微博（Weibo）トレンド**、**B站（Bilibili）トレンド**、**独自の RSS フィード**を、静かで一目でわかるメニューバーパネルに集約します。オプションの**AI 要約**が、一日の情報ノイズを引用付きの精読ブリーフィングに変えます。
 
-依存ゼロ。純 Swift。無料・オープンソース（MIT）。
+依存ゼロ。純 Swift。無料・ソース公開（MITNC-1.0）。
 
 ---
 
@@ -169,7 +169,7 @@ Sources/NewsBar/
 
 ## 🔍 キーワード
 
-`macOS メニューバーアプリ` · `ステータスバーアプリ` · `メニューバーニュース` · `ニュースアグリゲーター` · `SwiftUI` · `Swift` · `ネイティブ macOS アプリ` · `AI 要約` · `微博トレンド` · `B站トレンド` · `RSS リーダー` · `RSS アグリゲーター` · `トレンドトピック` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `メニューバー` · `オープンソース`
+`macOS メニューバーアプリ` · `ステータスバーアプリ` · `メニューバーニュース` · `ニュースアグリゲーター` · `SwiftUI` · `Swift` · `ネイティブ macOS アプリ` · `AI 要約` · `微博トレンド` · `B站トレンド` · `RSS リーダー` · `RSS アグリゲーター` · `トレンドトピック` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `メニューバー` · `ソース公開`
 
 ---
 
@@ -187,7 +187,9 @@ Sources/NewsBar/
 
 ## 📄 ライセンス
 
-MIT © 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
+このリポジトリのオリジナルのプロジェクト素材には [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`）が適用されます。ソース公開ライセンスであり、OSI 承認のオープンソースではありません。過去のリリースや第三者・別ライセンスの素材には元のライセンスが引き続き適用されます。
+
+© 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
 詳細は [LICENSE](LICENSE) を参照してください。
 
 ---
