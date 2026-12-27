@@ -27,13 +27,13 @@ private actor RetryAfterTransportFixture {
         calls += 1
         let sequence = calls
         var header: String?
-        if sequence == 1, let delayedHeader {
+        if sequence == 1, firstStarted != nil {
             firstStarted?.fulfill()
             if !releaseFirst {
                 await withCheckedContinuation { firstWaiter = $0 }
             }
             header = delayedHeader
-        } else if sequence == 1 || (sequence == 2 && delayedHeader != nil) {
+        } else if sequence == 1 || (sequence == 2 && firstStarted != nil) {
             header = initialHeader
         }
         let url = try XCTUnwrap(request.url)
@@ -154,5 +154,62 @@ final class SearchRetryAfterContractTests: XCTestCase {
         XCTAssertEqual(skip.used, 0)
         XCTAssertEqual(count, 2)
         XCTAssertEqual(before, after)
+    }
+    func testHTTPDateRetryAfterAndDurableCooldownSurviveFreshRouter() async throws {
+        let start = Date()
+        let clock = ResearchTestClock(start)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let header = formatter.string(from: start.addingTimeInterval(90001))
+        let fixture = RetryAfterTransportFixture(initialHeader: header)
+        let quota = SearchQuotaStore(fileURL: nil, now: { clock.now })
+        let file = try researchTestDirectory().appendingPathComponent("ledger.json")
+        let router = try makeRouter(fixture: fixture, clock: clock, quota: quota, ledger: ResearchLedger(fileURL: file))
+        _ = try await failure("date delay", router: router, ticket: SearchAttemptTicket(limit: 1))
+        let remaining = await router.cooldownRemaining(for: .tavily)
+        // The HTTP parser uses the wall clock; allow normal execution latency.
+        XCTAssertEqual(remaining, 90001, accuracy: 5)
+        clock.advance(86401)
+        let fresh = try makeRouter(fixture: fixture, clock: clock, quota: quota, ledger: ResearchLedger(fileURL: file))
+        let before = await quota.snapshot(for: .tavily, keyed: false)
+        let ticket = SearchAttemptTicket(limit: 1)
+        _ = try await failure("different intent after relaunch", router: fresh, ticket: ticket)
+        let after = await quota.snapshot(for: .tavily, keyed: false)
+        let count = await fixture.calls
+        XCTAssertEqual(ticket.used, 0)
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(count, 1)
+    }
+
+    func testLateSuccessDoesNotClearAnotherRequestsCooldown() async throws {
+        let clock = ResearchTestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let firstStarted = expectation(description: "first synthetic HTTP dispatch started")
+        let fixture = RetryAfterTransportFixture(initialHeader: "7200", firstStarted: firstStarted)
+        let quota = SearchQuotaStore(fileURL: nil, now: { clock.now })
+        let router = try makeRouter(fixture: fixture, clock: clock, quota: quota)
+        let late = Task { try await self.search("first in flight", router: router, ticket: SearchAttemptTicket(limit: 1)) }
+        await fulfillment(of: [firstStarted], timeout: 5)
+        do {
+            _ = try await failure("second in flight", router: router, ticket: SearchAttemptTicket(limit: 1))
+        } catch {
+            await fixture.releaseDelayedResponse()
+            _ = try? await late.value
+            throw error
+        }
+        await fixture.releaseDelayedResponse()
+        let completed = try await late.value
+        XCTAssertEqual(completed.hits.count, 1)
+        let remaining = await router.cooldownRemaining(for: .tavily)
+        XCTAssertEqual(remaining, 7200, accuracy: 0.1)
+        let before = await quota.snapshot(for: .tavily, keyed: false)
+        let ticket = SearchAttemptTicket(limit: 1)
+        _ = try await failure("third before expiry", router: router, ticket: ticket)
+        let after = await quota.snapshot(for: .tavily, keyed: false)
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(ticket.used, 0)
+        let count = await fixture.calls
+        XCTAssertEqual(count, 2)
     }
 }
