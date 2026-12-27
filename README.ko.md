@@ -14,13 +14,13 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Swift-5.9-orange" alt="Swift 5.9">
   <img src="https://img.shields.io/badge/macOS-15.0%2B-blue" alt="macOS 15.0+">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-green" alt="MITNC-1.0 License">
   <img src="https://img.shields.io/badge/Platforms-macOS-lightgrey" alt="Platforms: macOS">
 </p>
 
 **NewsBar**는 SwiftUI로 제작된 **네이티브 macOS 메뉴 바 / 상태 바 뉴스 앱**입니다. **웨이보(Weibo) 트렌드**, **빌리빌리(Bilibili) 트렌드**, 그리고 **사용자 자신의 RSS 피드**를 조용하고 한눈에 보이는 메뉴 바 패널에 모아줍니다. 선택적 **AI 요약**이 하루의 정보 소음을 출처가 명시된 정독 브리핑으로 바꿔줍니다.
 
-의존성 제로. 순수 Swift. 무료·오픈소스(MIT).
+의존성 제로. 순수 Swift. 무료·소스 공개(MITNC-1.0).
 
 ---
 
@@ -169,7 +169,7 @@ Sources/NewsBar/
 
 ## 🔍 키워드
 
-`macOS 메뉴 바 앱` · `상태 바 앱` · `메뉴 바 뉴스` · `뉴스 애그리게이터` · `SwiftUI` · `Swift` · `네이티브 macOS 앱` · `AI 요약` · `웨이보 트렌드` · `빌리빌리 트렌드` · `RSS 리더` · `RSS 애그리게이터` · `트렌드 토픽` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `메뉴 바` · `오픈소스`
+`macOS 메뉴 바 앱` · `상태 바 앱` · `메뉴 바 뉴스` · `뉴스 애그리게이터` · `SwiftUI` · `Swift` · `네이티브 macOS 앱` · `AI 요약` · `웨이보 트렌드` · `빌리빌리 트렌드` · `RSS 리더` · `RSS 애그리게이터` · `트렌드 토픽` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `메뉴 바` · `소스 공개`
 
 ---
 
@@ -187,7 +187,9 @@ Sources/NewsBar/
 
 ## 📄 라이선스
 
-MIT © 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
+이 저장소의 프로젝트 자체 자료에는 [MITNC-1.0](LICENSE)(`LicenseRef-MITNC-1.0`)이 적용됩니다. 소스 공개 라이선스이며 OSI 승인 오픈소스가 아닙니다. 이전 릴리스와 제3자 또는 별도 라이선스 자료에는 원래 라이선스가 적용됩니다.
+
+© 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
 자세한 내용은 [LICENSE](LICENSE)를 참조하세요.
 
 ---

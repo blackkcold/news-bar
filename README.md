@@ -14,13 +14,13 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Swift-5.9-orange" alt="Swift 5.9">
   <img src="https://img.shields.io/badge/macOS-15.0%2B-blue" alt="macOS 15.0+">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-green" alt="MITNC-1.0 License">
   <img src="https://img.shields.io/badge/Platforms-macOS-lightgrey" alt="Platforms: macOS">
 </p>
 
 **NewsBar** is a **native macOS menu bar / status bar news app** built with SwiftUI. It brings **Weibo trending**, **Bilibili trending**, and your own **RSS feeds** together into one quiet, glanceable menu bar panel. Optional **AI-powered summaries** turn the day's noise into a curated briefing with citations.
 
-Zero dependencies. Pure Swift. Free & open source (MIT).
+Zero dependencies. Pure Swift. Free and source-available (MITNC-1.0).
 
 ---
 
@@ -178,7 +178,7 @@ Sources/NewsBar/
 
 ## 🔍 Keywords
 
-`macOS menu bar app` · `status bar app` · `menu bar news` · `news aggregator` · `SwiftUI` · `Swift` · `native macOS app` · `AI summary` · `Weibo trending` · `Weibo hot search` · `Bilibili trending` · `RSS reader` · `RSS feed aggregator` · `trending topics` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `menu bar` · `menubar app` · `open source`
+`macOS menu bar app` · `status bar app` · `menu bar news` · `news aggregator` · `SwiftUI` · `Swift` · `native macOS app` · `AI summary` · `Weibo trending` · `Weibo hot search` · `Bilibili trending` · `RSS reader` · `RSS feed aggregator` · `trending topics` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `menu bar` · `menubar app` · `source-available`
 
 ---
 
@@ -197,7 +197,9 @@ Sources/NewsBar/
 
 ## 📄 License
 
-MIT © 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
+The repository's original project material is available under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`), a source-available license, not OSI-approved open source. Earlier releases retain their original licenses; third-party components and independently licensed material retain their own terms.
+
+© 2024-2026 [blackkcold](https://github.com/blackkcold) and contributors.
 See [LICENSE](LICENSE) for details.
 
 ---
