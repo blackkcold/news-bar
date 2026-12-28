@@ -1,4 +1,4 @@
-# NewsBar
+# NewsBar — native macOS menu bar news and RSS reader
 
 > A quiet macOS menu bar news aggregator — Weibo trending, Bilibili trending, and custom RSS feeds, all at a glance.
 
@@ -20,7 +20,19 @@
 
 **NewsBar** is a **native macOS menu bar / status bar news app** built with SwiftUI. It brings **Weibo trending**, **Bilibili trending**, and your own **RSS feeds** together into one quiet, glanceable menu bar panel. Optional **AI-powered summaries** turn the day's noise into a curated briefing with citations.
 
-Zero dependencies. Pure Swift. Free and source-available (MITNC-1.0).
+Native SwiftUI/AppKit, with embedded AI Core search and Sparkle updates. Free to download; optional AI providers may charge for requests. Source-available under MITNC-1.0.
+
+---
+
+## Start with your reading workflow
+
+- **Chinese trends in the macOS menu bar:** check Weibo hot search and Bilibili popular topics together, then open the original source instead of switching websites.
+- **Personal RSS and Atom reader on Mac:** add your subscriptions, open the Dashboard for source-by-source reading and use local interest ranking. Pause learning or clear your profile when needed; see [how recommendations work](docs/recommendations-explained.md).
+- **Article search and research briefing:** use ⌘K to find locally stored news, reading history and research first. Enable online search explicitly when needed; optional AI summaries show source links and research reports retain evidence.
+
+Learning and ranking are handled on the Mac. Online search, configured AI summary providers and research you request may send relevant content to external services and incur provider charges; the [privacy and recommendation guide](docs/recommendations-explained.md#data-and-privacy) explains the boundaries.
+
+For this particular NewsBar project use the download in [blackkcold/news-bar Releases](https://github.com/blackkcold/news-bar/releases/latest) and verify signing information there. Developers and coding agents can use the [isolated CLI and test guide](docs/agent-testing.md); the packaged app uses an embedded AI Core search library, not a separately installed Python server.
 
 ---
 
@@ -40,15 +52,15 @@ Zero dependencies. Pure Swift. Free and source-available (MITNC-1.0).
 - **📰 Retro Editorial Theme** — Optional 1960s editorial design with paper texture, brick-red accents, square clipping cards, and print-style source marks
 - **🪟 Modern Material Theme** — Native SwiftUI material appearance with clear editorial page headings
 - **🌓 Dark Mode** — Light / Dark / System auto, real-time switching
-- **📦 Zero Dependencies** — Pure Swift, no third-party libraries
+- **📦 Native app** — SwiftUI/AppKit with embedded SwiftPM libraries; no separate AI Core service required
 
 ---
 
 ## 📦 Install
 
-> Current version: **v3.7.0**
+> [Official stable release and download](https://github.com/blackkcold/news-bar/releases/latest) · Apple silicon · macOS 15.0+
 
-Download the latest DMG from [Releases](../../releases) and drag it to **Applications**.
+Download the latest DMG from [Releases](https://github.com/blackkcold/news-bar/releases/latest) and drag it to **Applications**.
 
 NewsBar is signed with a fixed self-signed certificate (no Apple Developer ID, not notarized). If Gatekeeper blocks the first launch, choose **System Settings → Privacy & Security → Open Anyway**. Every later version updates in place through Sparkle.
 
@@ -172,20 +184,14 @@ Sources/NewsBar/
 - **AppKit**: NSStatusBar, NSPopover
 - **AI APIs**: DeepSeek / MiniMax / OpenCode / Google AI Studio / Ollama Cloud / Custom
 - **Storage**: Encrypted file (AES-256-GCM, CryptoKit), UserDefaults, file-based cache (actor)
-- **Zero external dependencies**
-
----
-
-## 🔍 Keywords
-
-`macOS menu bar app` · `status bar app` · `menu bar news` · `news aggregator` · `SwiftUI` · `Swift` · `native macOS app` · `AI summary` · `Weibo trending` · `Weibo hot search` · `Bilibili trending` · `RSS reader` · `RSS feed aggregator` · `trending topics` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `menu bar` · `menubar app` · `source-available`
+- **Embedded dependencies**: [AI Core Search](https://github.com/blackkcold/ai-core) (pinned SwiftPM product) and Sparkle (updates)
 
 ---
 
 ## 🔗 Related Links
 
 - [How NewsBar recommends](docs/recommendations-explained.md) — local interests, ranking process and privacy
-- [Releases](../../releases)
+- [Releases](https://github.com/blackkcold/news-bar/releases/latest)
 - [Weibo Trending API](https://s.weibo.com)
 - [Bilibili Trending API](https://www.bilibili.com)
 - [DeepSeek Platform](https://platform.deepseek.com)

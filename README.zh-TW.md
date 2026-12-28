@@ -1,4 +1,4 @@
-# NewsBar
+# NewsBar — Mac 選單列新聞聚合與 RSS 閱讀器
 
 > 一款安靜的 macOS 選單列新聞聚合器 — 微博熱搜、B站熱搜、自訂 RSS，一目了然。
 
@@ -20,7 +20,15 @@
 
 **NewsBar** 是一款基於 SwiftUI 的**原生 macOS 選單列 / 狀態列新聞應用**。它將**微博熱搜**、**B站熱搜**與**你自己的 RSS 訂閱源**匯聚到一個安靜、一目瞭然的選單列面板中。可選**AI 智慧摘要**將一天的資訊噪音整理成帶引用的精讀簡報。
 
-零依賴。純 Swift。免費、原始碼可用（MITNC-1.0）。
+原生 SwiftUI / AppKit，內嵌 AI Core 搜尋與 Sparkle 更新。應用免費下載；選用的 AI 服務可能計費。原始碼可用（MITNC-1.0）。
+
+---
+
+## 閱讀場景
+
+從選單列查看微博、B站熱榜與 RSS 訂閱，在 Dashboard 按來源閱讀；本機興趣排序可暫停或清除，參見[推薦說明](docs/recommendations-explained.zh-CN.md)。⌘K 先搜尋本機新聞、閱讀歷史與研究，使用者明確允許後才補充網頁。選用的 AI 摘要及線上研究可能將相關內容傳送給設定的服務商並計費。
+
+本專案的正式下載來自 [blackkcold/news-bar Releases](https://github.com/blackkcold/news-bar/releases/latest)。開發者可參考[隔離 CLI 與測試](docs/agent-testing.md)。
 
 ---
 
@@ -38,15 +46,15 @@
 - **📰 復古報刊主題** — 可選 1960 年代編輯風設計：紙張紋理、磚紅點綴、方形剪報卡片、印刷風來源徽記
 - **🪟 現代材質主題** — 原生 SwiftUI 材質外觀，搭配清晰的編輯式頁面抬頭
 - **🌓 深色模式** — 淺色 / 深色 / 跟隨系統，即時切換
-- **📦 零依賴** — 純 Swift，無第三方函式庫
+- **📦 原生應用** — SwiftUI / AppKit 與內嵌 SwiftPM 模組，無需獨立部署 AI Core 服務
 
 ---
 
 ## 📦 安裝
 
-> 目前版本：**v3.7.0**
+> [官方穩定版與下載入口](https://github.com/blackkcold/news-bar/releases/latest) · Apple 晶片 · macOS 15.0+
 
-從 [Releases](../../releases) 下載最新 DMG，拖入 **Applications** 即可。
+從 [Releases](https://github.com/blackkcold/news-bar/releases/latest) 下載最新 DMG，拖入 **Applications** 即可。
 
 本 App 使用固定自簽憑證簽名（無 Apple Developer ID，未公證）。首次開啟如被 Gatekeeper 攔截，請到 **系統設定 → 隱私權與安全性 → 仍要打開**。之後所有版本由 Sparkle 原地升級，不再重複攔截。
 
@@ -163,19 +171,13 @@ Sources/NewsBar/
 - **AppKit**: NSStatusBar, NSPopover
 - **AI APIs**: DeepSeek / MiniMax / OpenCode / Google AI Studio / Ollama Cloud / 自訂
 - **儲存**: 加密檔案（AES-256-GCM, CryptoKit）、UserDefaults、檔案快取（actor）
-- **零外部依賴**
-
----
-
-## 🔍 關鍵字
-
-`macOS 選單列應用` · `狀態列應用` · `選單列新聞` · `新聞聚合器` · `SwiftUI` · `Swift` · `原生 macOS 應用` · `AI 摘要` · `微博熱搜` · `B站熱搜` · `RSS 閱讀器` · `RSS 聚合` · `熱搜話題` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `選單列` · `原始碼可用`
+- **內嵌依賴**：[AI Core Search](https://github.com/blackkcold/ai-core)（固定 SwiftPM 產品）與 Sparkle（更新）
 
 ---
 
 ## 🔗 相關連結
 
-- [Releases](../../releases)
+- [Releases](https://github.com/blackkcold/news-bar/releases/latest)
 - [微博熱搜 API](https://s.weibo.com)
 - [B站熱搜 API](https://www.bilibili.com)
 - [DeepSeek Platform](https://platform.deepseek.com)

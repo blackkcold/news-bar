@@ -1,4 +1,4 @@
-# NewsBar
+# NewsBar — macOS メニューバーのニュース・RSS リーダー
 
 > 静かな macOS メニューバーニュースアグリゲーター — 微博（Weibo）トレンド、B站（Bilibili）トレンド、カスタム RSS フィードを一目で確認。
 
@@ -20,7 +20,15 @@
 
 **NewsBar** は SwiftUI で作られた**ネイティブ macOS メニューバー / ステータスバーニュースアプリ**です。**微博（Weibo）トレンド**、**B站（Bilibili）トレンド**、**独自の RSS フィード**を、静かで一目でわかるメニューバーパネルに集約します。オプションの**AI 要約**が、一日の情報ノイズを引用付きの精読ブリーフィングに変えます。
 
-依存ゼロ。純 Swift。無料・ソース公開（MITNC-1.0）。
+ネイティブ SwiftUI / AppKit、組み込み AI Core 検索と Sparkle 更新。アプリは無料でダウンロードできます。任意の AI プロバイダーは有料の場合があります。ソース公開（MITNC-1.0）。
+
+---
+
+## 読み方に合わせて使う
+
+メニューバーから Weibo、Bilibili と RSS/Atom の新着をまとめて確認し、Dashboard で配信元別に読みます。興味に合わせた並び替えは Mac 上で実行され、一時停止や消去が可能です（[推薦の仕組み（英語）](docs/recommendations-explained.md)）。⌘K でローカルの記事、履歴、調査結果を先に検索し、明示的に許可した場合のみウェブ検索を追加します。任意の AI 要約やオンライン調査は設定したプロバイダーに関連データを送信し、料金が発生する場合があります。
+
+このプロジェクトの公式ダウンロードは [blackkcold/news-bar Releases](https://github.com/blackkcold/news-bar/releases/latest) です。開発者向けの[隔離 CLI・テスト手順（中国語）](docs/agent-testing.md)も参照できます。
 
 ---
 
@@ -38,15 +46,15 @@
 - **📰 レトロ新聞テーマ** — 1960 年代のエディトリアルデザイン：紙の質感、赤煉瓦色のアクセント、スクエアな切り抜きカード、印刷風のソースマーク
 - **🪟 モダンマテリアルテーマ** — ネイティブ SwiftUI マテリアル外観と明確なエディトリアルページヘッダー
 - **🌓 ダークモード** — ライト / ダーク / システム追従、リアルタイム切替
-- **📦 依存ゼロ** — 純 Swift、サードパーティライブラリなし
+- **📦 ネイティブアプリ** — SwiftUI / AppKit と組み込み SwiftPM モジュール。別途 AI Core サービスの構築は不要
 
 ---
 
 ## 📦 インストール
 
-> 現在のバージョン：**v3.7.0**
+> [公式安定版・ダウンロード](https://github.com/blackkcold/news-bar/releases/latest) · Apple シリコン · macOS 15.0+
 
-[Releases](../../releases) から最新の DMG をダウンロードし、**Applications** にドラッグします。
+[Releases](https://github.com/blackkcold/news-bar/releases/latest) から最新の DMG をダウンロードし、**Applications** にドラッグします。
 
 本アプリは固定の自己署名証明書で署名されています（Apple Developer ID なし、公証なし）。初回起動時に Gatekeeper にブロックされた場合は、**システム設定 → プライバシーとセキュリティ → このまま開く** を選んでください。以降のバージョンは Sparkle が自動で更新します。
 
@@ -163,19 +171,13 @@ Sources/NewsBar/
 - **AppKit**: NSStatusBar, NSPopover
 - **AI APIs**: DeepSeek / MiniMax / OpenCode / Google AI Studio / Ollama Cloud / カスタム
 - **ストレージ**: 暗号化ファイル（AES-256-GCM, CryptoKit）、UserDefaults、ファイルキャッシュ（actor）
-- **外部依存ゼロ**
-
----
-
-## 🔍 キーワード
-
-`macOS メニューバーアプリ` · `ステータスバーアプリ` · `メニューバーニュース` · `ニュースアグリゲーター` · `SwiftUI` · `Swift` · `ネイティブ macOS アプリ` · `AI 要約` · `微博トレンド` · `B站トレンド` · `RSS リーダー` · `RSS アグリゲーター` · `トレンドトピック` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `メニューバー` · `ソース公開`
+- **組み込み依存関係**：[AI Core Search](https://github.com/blackkcold/ai-core)（固定の SwiftPM 製品）、Sparkle（更新）
 
 ---
 
 ## 🔗 関連リンク
 
-- [Releases](../../releases)
+- [Releases](https://github.com/blackkcold/news-bar/releases/latest)
 - [微博トレンド API](https://s.weibo.com)
 - [B站トレンド API](https://www.bilibili.com)
 - [DeepSeek Platform](https://platform.deepseek.com)

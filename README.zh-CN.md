@@ -1,4 +1,4 @@
-# NewsBar
+# NewsBar — Mac 菜单栏新闻聚合与 RSS 阅读器
 
 > 一款安静的 macOS 菜单栏新闻聚合器 — 微博热搜、B站热搜、自定义 RSS，一目了然。
 
@@ -20,7 +20,19 @@
 
 **NewsBar** 是一款基于 SwiftUI 的**原生 macOS 菜单栏 / 状态栏新闻应用**。它将**微博热搜**、**B站热搜**和**你自己的 RSS 订阅源**汇聚到一个安静、一目了然的菜单栏面板中。可选**AI 智能摘要**将一天的信息噪音整理成带引用的精读简报。
 
-零依赖。纯 Swift。免费、源码可用（MITNC-1.0）。
+原生 SwiftUI / AppKit，内嵌 AI Core 搜索与 Sparkle 更新。应用免费下载；可选 AI 服务商可能计费。源码可用（MITNC-1.0）。
+
+---
+
+## 按你的阅读场景开始
+
+- **Mac 菜单栏热榜**：把微博热搜、B站热门和订阅源聚合到一处，点击来源打开原文，不用在多个网站来回切换。
+- **个人 RSS / Atom 阅读器**：添加自己的订阅，进入 Dashboard 按来源阅读；本地兴趣排序可暂停学习、清除记录和调整关注，详见[推荐原理与我的兴趣](docs/recommendations-explained.zh-CN.md)。
+- **资讯检索与研究简报**：⌘K 优先搜索本机新闻、阅读历史与研究，明确开启联网后才补充网页；可选 AI 摘要保留原文入口，研究报告附证据。
+
+兴趣学习与推荐排序在本机执行；联网搜索、AI 摘要及主动研究可能将必要内容交给所选服务商，产生服务商费用，详见[推荐与数据隐私说明](docs/recommendations-explained.zh-CN.md)。
+
+本项目 NewsBar 的正式下载来自 [blackkcold/news-bar Releases](https://github.com/blackkcold/news-bar/releases/latest)，请在此核对发布信息。开发者和 Agent 可使用[隔离 CLI 与测试说明](docs/agent-testing.md)；应用内嵌 AI Core 搜索模块，不要求另装 Python 服务。
 
 ---
 
@@ -40,15 +52,15 @@
 - **📰 复古报刊主题** — 可选 1960 年代编辑风设计：纸张纹理、砖红点缀、方形剪报卡片、印刷风来源徽记
 - **🪟 现代材质主题** — 原生 SwiftUI 材质外观，搭配清晰的编辑式页面抬头
 - **🌓 暗色模式** — 浅色 / 深色 / 跟随系统，实时切换
-- **📦 零依赖** — 纯 Swift，无第三方库
+- **📦 原生应用** — SwiftUI / AppKit 与内嵌 SwiftPM 模块，无需独立部署 AI Core 服务
 
 ---
 
 ## 📦 安装
 
-> 当前版本：**v3.7.0**
+> [官方稳定版及下载入口](https://github.com/blackkcold/news-bar/releases/latest) · Apple 芯片 · macOS 15.0+
 
-从 [Releases](../../releases) 下载最新 DMG，拖入 **Applications** 即可。
+从 [Releases](https://github.com/blackkcold/news-bar/releases/latest) 下载最新 DMG，拖入 **Applications** 即可。
 
 本 App 使用固定自签证书签名（无 Apple Developer ID，未公证）。首次打开如被 Gatekeeper 拦截，请到 **系统设置 → 隐私与安全性 → 仍要打开**。之后所有版本由 Sparkle 原地升级，不再重复拦截。
 
@@ -172,20 +184,14 @@ Sources/NewsBar/
 - **AppKit**: NSStatusBar, NSPopover
 - **AI APIs**: DeepSeek / MiniMax / OpenCode / Google AI Studio / Ollama Cloud / 自定义
 - **存储**: 加密文件（AES-256-GCM, CryptoKit）、UserDefaults、文件缓存（actor）
-- **零外部依赖**
-
----
-
-## 🔍 关键词
-
-`macOS 菜单栏应用` · `状态栏应用` · `菜单栏新闻` · `新闻聚合器` · `SwiftUI` · `Swift` · `原生 macOS 应用` · `AI 摘要` · `微博热搜` · `B站热搜` · `RSS 阅读器` · `RSS 聚合` · `热搜话题` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `菜单栏` · `源码可用`
+- **内嵌依赖**：[AI Core Search](https://github.com/blackkcold/ai-core)（固定 SwiftPM 产品）与 Sparkle（更新）
 
 ---
 
 ## 🔗 相关链接
 
 - [推荐原理与我的兴趣](docs/recommendations-explained.zh-CN.md) — 本地兴趣、排序过程与隐私说明
-- [Releases](../../releases)
+- [Releases](https://github.com/blackkcold/news-bar/releases/latest)
 - [微博热搜 API](https://s.weibo.com)
 - [B站热搜 API](https://www.bilibili.com)
 - [DeepSeek Platform](https://platform.deepseek.com)

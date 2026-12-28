@@ -1,4 +1,4 @@
-# NewsBar
+# NewsBar — macOS 메뉴 바 뉴스 및 RSS 리더
 
 > 조용한 macOS 메뉴 바 뉴스 애그리게이터 — 웨이보(Weibo) 트렌드, 빌리빌리(Bilibili) 트렌드, 커스텀 RSS 피드를 한눈에.
 
@@ -20,7 +20,15 @@
 
 **NewsBar**는 SwiftUI로 제작된 **네이티브 macOS 메뉴 바 / 상태 바 뉴스 앱**입니다. **웨이보(Weibo) 트렌드**, **빌리빌리(Bilibili) 트렌드**, 그리고 **사용자 자신의 RSS 피드**를 조용하고 한눈에 보이는 메뉴 바 패널에 모아줍니다. 선택적 **AI 요약**이 하루의 정보 소음을 출처가 명시된 정독 브리핑으로 바꿔줍니다.
 
-의존성 제로. 순수 Swift. 무료·소스 공개(MITNC-1.0).
+네이티브 SwiftUI / AppKit, 내장 AI Core 검색과 Sparkle 업데이트. 앱 다운로드는 무료이며 선택적 AI 제공업체에는 비용이 발생할 수 있습니다. 소스 공개(MITNC-1.0).
+
+---
+
+## 읽기 방식에 맞게 시작하기
+
+메뉴 바에서 Weibo, Bilibili 및 RSS/Atom을 함께 확인하고 Dashboard에서 출처별로 읽습니다. 관심사에 따른 정렬은 Mac에서 실행하며 학습을 중단하거나 지울 수 있습니다([추천 방식 안내(영어)](docs/recommendations-explained.md)). ⌘K로 로컬 기사, 읽기 기록 및 조사 결과를 먼저 검색하고 명시적으로 허용한 경우에만 웹 검색을 추가합니다. 선택적 AI 요약 및 온라인 조사에서는 관련 정보가 설정된 제공업체로 전송되며 요금이 발생할 수 있습니다.
+
+이 프로젝트의 공식 다운로드는 [blackkcold/news-bar Releases](https://github.com/blackkcold/news-bar/releases/latest)입니다. 개발자는 [격리 CLI 및 테스트 안내(중국어)](docs/agent-testing.md)를 참고하세요.
 
 ---
 
@@ -38,15 +46,15 @@
 - **📰 레트로 신문 테마** — 선택 가능한 1960년대 에디토리얼 디자인: 종이 질감, 벽돌색 포인트, 사각 클리핑 카드, 인쇄풍 소스 마크
 - **🪟 모던 머티리얼 테마** — 네이티브 SwiftUI 머티리얼 외관과 명확한 에디토리얼 페이지 헤더
 - **🌓 다크 모드** — 라이트 / 다크 / 시스템 자동, 실시간 전환
-- **📦 의존성 제로** — 순수 Swift, 서드파티 라이브러리 없음
+- **📦 네이티브 앱** — SwiftUI / AppKit 및 내장 SwiftPM 모듈, 별도 AI Core 서비스 설치 불필요
 
 ---
 
 ## 📦 설치
 
-> 현재 버전: **v3.7.0**
+> [공식 안정 버전 및 다운로드](https://github.com/blackkcold/news-bar/releases/latest) · Apple Silicon · macOS 15.0+
 
-[Releases](../../releases)에서 최신 DMG를 다운로드하고 **Applications**에 드래그하세요.
+[Releases](https://github.com/blackkcold/news-bar/releases/latest)에서 최신 DMG를 다운로드하고 **Applications**에 드래그하세요.
 
 이 앱은 고정된 자체 서명 인증서로 서명되었습니다(Apple Developer ID 없음, 공증 없음). 처음 실행할 때 Gatekeeper가 차단하면 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 선택하세요. 이후 버전은 Sparkle이 자동으로 업데이트합니다.
 
@@ -163,19 +171,13 @@ Sources/NewsBar/
 - **AppKit**: NSStatusBar, NSPopover
 - **AI APIs**: DeepSeek / MiniMax / OpenCode / Google AI Studio / Ollama Cloud / 커스텀
 - **저장**: 암호화 파일(AES-256-GCM, CryptoKit), UserDefaults, 파일 캐시(actor)
-- **외부 의존성 제로**
-
----
-
-## 🔍 키워드
-
-`macOS 메뉴 바 앱` · `상태 바 앱` · `메뉴 바 뉴스` · `뉴스 애그리게이터` · `SwiftUI` · `Swift` · `네이티브 macOS 앱` · `AI 요약` · `웨이보 트렌드` · `빌리빌리 트렌드` · `RSS 리더` · `RSS 애그리게이터` · `트렌드 토픽` · `DeepSeek` · `Gemini` · `MiniMax` · `Ollama` · `메뉴 바` · `소스 공개`
+- **내장 의존성**: [AI Core Search](https://github.com/blackkcold/ai-core) (고정 SwiftPM 제품), Sparkle (업데이트)
 
 ---
 
 ## 🔗 관련 링크
 
-- [Releases](../../releases)
+- [Releases](https://github.com/blackkcold/news-bar/releases/latest)
 - [웨이보 트렌드 API](https://s.weibo.com)
 - [빌리빌리 트렌드 API](https://www.bilibili.com)
 - [DeepSeek Platform](https://platform.deepseek.com)
