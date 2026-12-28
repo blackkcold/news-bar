@@ -573,18 +573,8 @@ actor SearchRouter {
                 invalidKeyFingerprints.removeValue(forKey: provider.id)
             }
 
-            if let until = cooldownUntil[provider.id], until > current {
-                record(.cooling, for: provider.id, until: until)
-                failures.append(
-                    SearchProviderFailure(
-                        provider: provider.id,
-                        reason: .coolingDown(until: until)
-                    )
-                )
-                continue
-            }
-            // A quota block outlives this process; adopt it before dispatching.
-            if let until = ledger?.providerCooldown(provider.id, at: current), until > current {
+            // Use the later of memory and durable state.
+            if let until = activeCooldown(for: provider.id, at: now()) {
                 cooldownUntil[provider.id] = until
                 record(.cooling, for: provider.id, until: until)
                 failures.append(
@@ -634,6 +624,13 @@ actor SearchRouter {
                         failovers += 1
                         break providerAttempt
                     }
+                }
+                // An in-flight peer may have been throttled during an
+                // authorization await or between transport retries.
+                if let until = activeCooldown(for: provider.id, at: now()) {
+                    record(.cooling, for: provider.id, until: until)
+                    failures.append(SearchProviderFailure(provider: provider.id, reason: .coolingDown(until: until)))
+                    break providerAttempt
                 }
                 guard attempts.remaining > 0 else {
                     failures.append(
@@ -756,9 +753,16 @@ actor SearchRouter {
                             throw CancellationError()
                         }
                     }
-                    consecutiveQuotaFailures[provider.id] = nil
-                    cooldownUntil[provider.id] = nil
-                    record(.succeeded, for: provider.id)
+                    // A late success admitted before another request's 429
+                    // does not revoke a current upstream delay.
+                    if let until = activeCooldown(for: provider.id, at: now()) {
+                        cooldownUntil[provider.id] = until
+                        record(.cooling, for: provider.id, until: until)
+                    } else {
+                        consecutiveQuotaFailures[provider.id] = nil
+                        cooldownUntil[provider.id] = nil
+                        record(.succeeded, for: provider.id)
+                    }
 
                     let limited = Array(
                         SearchResultRanking.deduplicated(hits).prefix(query.maxResults)
@@ -1002,8 +1006,7 @@ actor SearchRouter {
 
     func cooldownRemaining(for provider: SearchProviderID, at date: Date? = nil) -> TimeInterval {
         let current = date ?? now()
-        let until = cooldownUntil[provider] ?? ledger?.providerCooldown(provider, at: current)
-        guard let until else { return 0 }
+        guard let until = activeCooldown(for: provider, at: current) else { return 0 }
         return max(0, until.timeIntervalSince(current))
     }
 
@@ -1028,8 +1031,7 @@ actor SearchRouter {
                 )
                 continue
             }
-            let persisted = ledger?.providerCooldown(id, at: current)
-            if let until = cooldownUntil[id] ?? persisted, until > current {
+            if let until = activeCooldown(for: id, at: current) {
                 result.append(
                     SearchProviderStatus(
                         provider: id,
@@ -1120,6 +1122,21 @@ actor SearchRouter {
         )
     }
 
+    private func activeCooldown(for provider: SearchProviderID, at date: Date) -> Date? {
+        let memory = cooldownUntil[provider].flatMap { $0 > date ? $0 : nil }
+        let persisted = ledger?.providerCooldown(provider, at: date)
+        return [memory, persisted].compactMap { $0 }.max()
+    }
+
+    /// The longer prohibition always wins, including a shorter throttled
+    /// response arriving after a longer one while no ledger is configured.
+    private func extendCooldown(for provider: SearchProviderID, until proposed: Date, at date: Date) -> Date {
+        let until = max(proposed, activeCooldown(for: provider, at: date) ?? proposed)
+        cooldownUntil[provider] = until
+        ledger?.recordProviderCooldown(provider, until: until, at: date)
+        return until
+    }
+
     @discardableResult
     private func recordRateLimit(
         for provider: SearchProviderID,
@@ -1130,15 +1147,13 @@ actor SearchRouter {
         consecutiveQuotaFailures[provider] = failures
         let ladder: [TimeInterval] = [60, 300, 900, 3600]
         let backoff = ladder[min(failures - 1, ladder.count - 1)]
-        // Honour the provider's hint, but bound it: a bad header must not park
-        // a provider for a day, and a zero must not hammer it.
-        let delay = retryAfter.map { min(max($0, 60), 24 * 3600) } ?? backoff
-        let until = date.addingTimeInterval(delay)
-        cooldownUntil[provider] = until
-        // Persist the block so a relaunch cannot immediately re-spend a limit
-        // that the provider already refused.
-        ledger?.recordProviderCooldown(provider, until: until, at: date)
-        return until
+        // Honour the minimum requested delay, not an early one-day retry.
+        // Retain the defensive floor. Extreme finite delays are parked at a
+        // representable far-future date rather than resuming the next day.
+        let delay = retryAfter.flatMap { $0.isFinite ? max($0, 60) : nil } ?? backoff
+        let horizon = Date.distantFuture.timeIntervalSince(date)
+        let until = delay > horizon ? Date.distantFuture : date.addingTimeInterval(delay)
+        return extendCooldown(for: provider, until: until, at: date)
     }
 
     /// `402` means the allowance is gone, not that we were too fast. Park the
@@ -1151,9 +1166,7 @@ actor SearchRouter {
     ) -> Date {
         let limit = SearchRateLimits.limit(for: provider, keyed: keyed)
         let until = limit.resetDate(after: date, calendar: Self.utcCalendar)
-        cooldownUntil[provider] = until
-        ledger?.recordProviderCooldown(provider, until: until, at: date)
-        return until
+        return extendCooldown(for: provider, until: until, at: date)
     }
 
     private func record(
