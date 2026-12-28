@@ -15,6 +15,20 @@ final class LocalInterestTests: XCTestCase {
         XCTAssertEqual(ContentIdentity.canonicalURL("https://example.com/a?b=2&a=1&utm_medium=r"), "https://example.com/a?b=2&a=1")
     }
 
+    func testKernelBoundaryPreservesHistoricalIDsAndSourcePayload() throws {
+        let url = "https://example.com/a?utm_source=x"
+        let sourceJSON = Data(#"{"type":"rss","name":"Tech","url":"https://example.com/feed"}"#.utf8)
+        let source = try JSONDecoder().decode(NewsSource.self, from: sourceJSON)
+        let article = NewsItem(title: "Title", url: url, source: source)
+        XCTAssertEqual(article.id, "6d4f545f1a4331de933044e29dd3547f415c5f61717654e952ec022ec709be42")
+        XCTAssertEqual(ContentIdentity.id(for: url), "84a60c894875ec90b2b09c353997fc03ae33d8f349c559c316173e85db0f2fea")
+        let oldRoundTrip = try JSONDecoder().decode(NewsItem.self, from: JSONEncoder().encode(article))
+        XCTAssertEqual(oldRoundTrip.id, article.id)
+        XCTAssertEqual(oldRoundTrip.source, source)
+        XCTAssertEqual(source.displayName, "Tech")
+        XCTAssertEqual(source.iconName, "antenna.radiowaves.left.and.right")
+    }
+
     func testArchivePreservesFirstSeenAndUnknownPublicationDate() {
         var state = LocalInterestState()
         let start = Date(timeIntervalSince1970: 1_800_000_000)
