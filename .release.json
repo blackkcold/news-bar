@@ -17,7 +17,7 @@
   "release_branch": true,
   "auto_merge": false,
   "release_note_style": "structured-cn",
-  "summary": "AI 摘要升级为轻量深研：默认先解释再补充可核验的扩展信息，预规划扩展搜索并保留一次受限补搜；修复搜索后布局卡死与摘要静默消失。",
-  "summary_en": "Upgrades the AI summary to lightweight research with explanation plus verifiable extension, a preplanned expansion search and one bounded follow-up search; fixes a layout hang after search and silently hidden summary feedback.",
-  "validation": "Full swift test with published AI Core v1.3.0 dependency: 2791 tests passed, 6 skipped, 0 failures. Signed packaging, appcast/delta, PR checks and installed-app verification are executed separately in this release run; live model/search provider quality is not asserted by offline tests."
+  "summary": "搜索限流冷却修复与 NewsBar 内核分层第一阶段",
+  "summary_en": "Preserves search cooldowns and introduces the first isolated NewsBar domain contracts while retaining existing data and frontend behavior.",
+  "validation": "Combined Mac CI 52211372623: 2800 tests executed, 6 skipped, 0 failures; build and launch probe passed. Released synthetic SQLite state round-trip and reverse-read passed. Independent local Mac full swift test also executed 2800 tests, 6 skipped, 0 failures. Signed packaging, appcast, delta and ordinary release PR checks are verified separately. No real provider requests or personal data."
 }

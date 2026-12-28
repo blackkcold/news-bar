@@ -65,6 +65,20 @@ final class DashboardReaderPresentationState {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var openingTask: Task<Void, Never>?
     @ObservationIgnored private var dismissalTask: Task<Void, Never>?
+    typealias DismissalScheduler = @MainActor (Duration, @escaping @MainActor () -> Void) -> Task<Void, Never>
+    @ObservationIgnored private let scheduleDismissal: DismissalScheduler
+
+    /// Keep timing in the default scheduler; tests can deliver completions
+    /// out of order without assuming when the main actor is scheduled.
+    init(scheduleDismissal: @escaping DismissalScheduler = { delay, finish in
+        Task { @MainActor in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            finish()
+        }
+    }) {
+        self.scheduleDismissal = scheduleDismissal
+    }
 
     func present(
         request: NewsReaderRequest,
@@ -144,10 +158,8 @@ final class DashboardReaderPresentationState {
         }
 
         let settleDelay = reduceMotion ? 80 : 180
-        dismissalTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(settleDelay + 120))
+        dismissalTask = scheduleDismissal(.milliseconds(settleDelay + 120)) { [weak self] in
             guard let self,
-                  !Task.isCancelled,
                   self.generation == currentGeneration,
                   self.phase == .dismissing
             else { return }

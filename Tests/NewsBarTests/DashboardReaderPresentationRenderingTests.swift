@@ -4,10 +4,32 @@ import SwiftUI
 import XCTest
 @testable import NewsBar
 
+/// Manual scheduler intentionally allows a cancelled task's captured
+/// completion to be delivered, like an already-enqueued callback.
+@MainActor
+private final class ManualDismissalScheduler {
+    private(set) var delays: [Duration] = []
+    private(set) var tasks: [Task<Void, Never>] = []
+    private var completions: [@MainActor () -> Void] = []
+
+    func schedule(delay: Duration, finish: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        delays.append(delay)
+        completions.append(finish)
+        let task = Task<Void, Never> {}
+        tasks.append(task)
+        return task
+    }
+
+    func finish(at index: Int) {
+        completions[index]()
+    }
+}
+
 @MainActor
 final class DashboardReaderPresentationRenderingTests: XCTestCase {
     func testOlderDismissalDoesNotFinishNewerDismissal() async throws {
-        let state = DashboardReaderPresentationState()
+        let scheduler = ManualDismissalScheduler()
+        let state = DashboardReaderPresentationState(scheduleDismissal: scheduler.schedule)
         let first = makeRequest(title: "First synthetic article")
         let replacement = makeRequest(title: "Replacement synthetic article")
 
@@ -20,9 +42,9 @@ final class DashboardReaderPresentationRenderingTests: XCTestCase {
             isRetro: false,
             origin: nil
         )
-        try await Task.sleep(for: .milliseconds(30))
         state.dismiss(reduceMotion: false)
-        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(state.phase, .dismissing)
+        XCTAssertEqual(state.displayedRequest?.id, first.id)
         state.present(
             request: replacement,
             size: CGSize(width: 1180, height: 860),
@@ -32,22 +54,24 @@ final class DashboardReaderPresentationRenderingTests: XCTestCase {
             isRetro: false,
             origin: nil
         )
-        try await Task.sleep(for: .milliseconds(20))
         state.dismiss(reduceMotion: false)
+        XCTAssertEqual(scheduler.delays, [.milliseconds(300), .milliseconds(300)])
+        XCTAssertTrue(scheduler.tasks[0].isCancelled)
 
-        // The first dismissal's 300 ms deadline has passed, but the newer
-        // dismissal still has about 100 ms left to settle.
-        try await Task.sleep(for: .milliseconds(220))
+        // Deliver the old completion despite cancellation. It must not
+        // settle the newer dismissal, regardless of actor scheduling.
+        scheduler.finish(at: 0)
 
         XCTAssertEqual(state.phase, .dismissing)
         XCTAssertEqual(state.displayedRequest?.id, replacement.id)
-        try await Task.sleep(for: .milliseconds(340))
+        scheduler.finish(at: 1)
         XCTAssertEqual(state.phase, .idle)
         XCTAssertNil(state.displayedRequest)
     }
 
     func testOpenThenCloseBeforeFirstYieldDoesNotRevealReader() async throws {
-        let state = DashboardReaderPresentationState()
+        let scheduler = ManualDismissalScheduler()
+        let state = DashboardReaderPresentationState(scheduleDismissal: scheduler.schedule)
         state.present(
             request: makeRequest(title: "Synthetic article"),
             size: CGSize(width: 960, height: 720),
@@ -63,7 +87,9 @@ final class DashboardReaderPresentationRenderingTests: XCTestCase {
 
         XCTAssertEqual(state.phase, .dismissing)
         XCTAssertFalse(state.readerVisible)
-        try await Task.sleep(for: .milliseconds(340))
+        XCTAssertEqual(scheduler.delays, [.milliseconds(300)])
+        scheduler.finish(at: 0)
+        XCTAssertEqual(state.phase, .idle)
     }
 
     func testOldHeroCompletionDoesNotClearReplacement() async throws {
