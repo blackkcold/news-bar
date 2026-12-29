@@ -4,6 +4,10 @@ import SwiftUI
 import XCTest
 @testable import NewsBar
 
+private final class StabilityMarkedEditor: NSTextView {
+    override func hasMarkedText() -> Bool { true }
+}
+
 private final class StabilityLockedInt: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Int
@@ -85,6 +89,7 @@ private struct NativeTextLineLayout: Sendable {
     let typographicBounds: CGRect
     let characterCount: Int
     let runBounds: [CGRect]
+    let markerLengths: [ReaderSearchInsightCard.CitationTarget: Int]
 }
 
 private struct NativeTextLayout: Sendable {
@@ -181,15 +186,20 @@ private struct NativeTextLayoutReader<Content: View>: View {
                         for line in anchored.layout {
                             var characterCount = 0
                             var runBounds: [CGRect] = []
+                            var markers: [ReaderSearchInsightCard.CitationTarget: Int] = [:]
                             for run in line {
                                 characterCount += run.characterIndices.count
                                 runBounds.append(run.typographicBounds.rect)
+                                if let target = run[ReaderSearchInsightCard.CitationTarget.self] {
+                                    markers[target, default: 0] += run.characterIndices.count
+                                }
                             }
                             lines.append(NativeTextLineLayout(
                                 baselineOrigin: line.origin,
                                 typographicBounds: line.typographicBounds.rect,
                                 characterCount: characterCount,
-                                runBounds: runBounds
+                                runBounds: runBounds,
+                                markerLengths: markers
                             ))
                         }
                         return NativeTextLayout(
@@ -203,6 +213,11 @@ private struct NativeTextLayoutReader<Content: View>: View {
                 }
         }
     }
+}
+
+@MainActor @Observable private final class CitationRequest {
+    var position = ScrollPosition(idType: String.self)
+    let navigation = ReaderCitationNavigation()
 }
 
 @MainActor
@@ -652,6 +667,331 @@ final class ReaderSearchStabilityTests: XCTestCase {
         }
     }
 
+    func testOffscreenCitationScrollReachesFirstMatchingQuoteAndReturns() async throws {
+        for width: CGFloat in [340, 360] {
+            try await checkCitationScroll(width: width, language: .en)
+            try await checkCitationScroll(width: width, language: .zh)
+        }
+    }
+
+    func testCitationDragReleasesResultAnchoringWithoutLosingReturn() throws {
+        let navigation = ReaderCitationNavigation()
+        let target = ReaderSearchInsightCard.CitationTarget(pointID: 10, sourceIndex: 22)
+        let answer = ReaderCitationNavigation.Answer(query: "q", points: [], sources: [])
+        navigation.reveal(target, at: 34, in: answer)
+        let jump = try XCTUnwrap(navigation.pending)
+        XCTAssertTrue(navigation.ownsScroll)
+        navigation.laidOut(jump)
+        navigation.perform(jump, show: { XCTAssertEqual($0, target.scrollID) }, restore: { _ in XCTFail() })
+        XCTAssertEqual(navigation.focus?.destination, .quote(target))
+        navigation.interrupt()
+        XCTAssertFalse(navigation.ownsScroll)
+        XCTAssertEqual(navigation.selected, target)
+        navigation.laidOut(jump)
+        XCTAssertNil(navigation.ready)
+        XCTAssertTrue(navigation.handleEscape())
+        XCTAssertTrue(navigation.ownsScroll)
+        let back = try XCTUnwrap(navigation.pending)
+        navigation.laidOut(back)
+        navigation.perform(back, show: { _ in XCTFail() }, restore: { XCTAssertEqual($0, 34) })
+        XCTAssertEqual(navigation.focus?.destination, .marker(target))
+        XCTAssertFalse(navigation.ownsScroll)
+        XCTAssertFalse(navigation.handleEscape())
+        navigation.perform(back, show: { _ in XCTFail() }, restore: { _ in XCTFail() })
+        navigation.reveal(target, at: 12, in: answer)
+        let again = try XCTUnwrap(navigation.pending)
+        navigation.laidOut(again)
+        navigation.perform(again, show: { _ in }, restore: { _ in XCTFail() })
+        navigation.interrupt()
+        XCTAssertTrue(navigation.returnToMarker())
+        let interrupted = try XCTUnwrap(navigation.pending)
+        navigation.interrupt()
+        navigation.laidOut(interrupted)
+        navigation.perform(interrupted, show: { _ in XCTFail() }, restore: { _ in XCTFail() })
+        XCTAssertNil(navigation.focus)
+        XCTAssertFalse(navigation.ownsScroll)
+    }
+
+    func testCitationScrollRejectsStaleLayoutAndInterruptedReturn() throws {
+        let navigation = ReaderCitationNavigation()
+        let answer = ReaderCitationNavigation.Answer(query: "one", points: [], sources: [])
+        let first = ReaderSearchInsightCard.CitationTarget(pointID: 10, sourceIndex: 22)
+        let second = ReaderSearchInsightCard.CitationTarget(pointID: 20, sourceIndex: 22)
+        XCTAssertFalse(navigation.returnToMarker())
+        navigation.reveal(first, at: 10, in: answer)
+        let stale = try XCTUnwrap(navigation.pending)
+        navigation.reveal(second, at: 52, in: answer)
+        let current = try XCTUnwrap(navigation.pending)
+        navigation.laidOut(stale)
+        XCTAssertNil(navigation.ready)
+        navigation.perform(current, show: { _ in XCTFail() }, restore: { _ in XCTFail() })
+        XCTAssertNil(navigation.focus)
+        navigation.laidOut(current)
+        navigation.interrupt()
+        navigation.perform(current, show: { _ in XCTFail() }, restore: { _ in XCTFail() })
+        XCTAssertNil(navigation.focus)
+        XCTAssertFalse(navigation.ownsScroll)
+        navigation.reveal(second, at: 55, in: answer)
+        XCTAssertTrue(navigation.returnToMarker())
+        let back = try XCTUnwrap(navigation.pending)
+        navigation.cancel()
+        navigation.laidOut(back)
+        navigation.perform(back, show: { _ in XCTFail() }, restore: { _ in XCTFail() })
+        XCTAssertNil(navigation.focus)
+        XCTAssertNil(navigation.ready)
+        XCTAssertFalse(navigation.returnToMarker())
+        navigation.reveal(first, at: 12, in: answer)
+        navigation.validate(.init(query: "two", points: [], sources: []))
+        XCTAssertFalse(navigation.ownsScroll)
+        navigation.reveal(first, at: 12, in: answer)
+        navigation.validate(nil)
+        XCTAssertNil(navigation.pending)
+        navigation.reveal(first, at: 12, in: answer)
+        let folding = try XCTUnwrap(navigation.pending)
+        navigation.expanded = false
+        navigation.laidOut(folding)
+        XCTAssertFalse(navigation.ownsScroll)
+        XCTAssertNil(navigation.ready)
+        navigation.expanded = true
+        XCTAssertTrue(navigation.handleEscape())
+        XCTAssertFalse(navigation.expanded)
+        XCTAssertFalse(navigation.handleEscape())
+    }
+
+    func testCitationActivationRejectsWrongPointHiddenSingleAndUnfinishedAnswers() throws {
+        typealias Target = ReaderSearchInsightCard.CitationTarget
+        let points: [ReaderAutoSearchSummary.Point] = [
+            .init(id: 10, text: "第一句", evidence: [1, 22, 22], quotes: ["甲", "乙", "丙"], support: .direct),
+            .init(id: 20, text: "第二句", evidence: [1], quotes: ["甲"], support: .direct),
+            .init(id: 30, text: "第三句", evidence: [22], quotes: ["乙"], support: .direct)
+        ]
+        let sources = [
+            AISearchSource(index: 22, url: "http://invalid.example", title: "同名", text: "乙丙"),
+            AISearchSource(index: 1, url: "https://valid.example", title: "同名", text: "甲")
+        ]
+        let navigation = ReaderCitationNavigation()
+        var selected: [Target] = []
+        func card(_ delivery: ReaderSearchInsightCard.Delivery, single: Bool = false) -> ReaderSearchInsightCard {
+            ReaderSearchInsightCard(
+                points: points, sources: single ? [sources[1]] : sources, language: .zh,
+                expanded: false, onToggleQuotes: { XCTFail() }, onOpenSource: { _ in XCTFail() },
+                delivery: delivery, navigation: navigation, onCitation: { selected.append($0) }
+            )
+        }
+        let first = Target(pointID: 10, sourceIndex: 1)
+        let second = Target(pointID: 10, sourceIndex: 22)
+        let markers = Target.markers(for: 10, citations: .make(points: points, sources: sources))
+        XCTAssertEqual(markers, [first, second])
+        XCTAssertTrue(Target.markers(for: 10, citations: .make(points: points, sources: [sources[1]])).isEmpty)
+        XCTAssertEqual(first.command(for: .rightArrow, in: markers), .select(second))
+        XCTAssertEqual(second.command(for: .leftArrow, in: markers), .select(first))
+        XCTAssertEqual(second.command(for: .return, in: markers), .activate(second))
+        XCTAssertEqual(first.command(for: .space, in: markers), .activate(first))
+        XCTAssertNil(first.command(for: .downArrow, in: markers))
+        XCTAssertNil(first.command(for: .escape, in: markers))
+        let url = try XCTUnwrap(second.label.link)
+        XCTAssertTrue(card(.complete).activateCitation(url, in: 10))
+        XCTAssertTrue(card(.complete).activateCitation(try XCTUnwrap(first.label.link), in: 10))
+        XCTAssertFalse(card(.complete).activateCitation(url, in: 20))
+        XCTAssertFalse(card(.complete).activateCitation(try XCTUnwrap(Target(pointID: 30, sourceIndex: 22).link), in: 30))
+        XCTAssertFalse(card(.complete).activateCitation(try XCTUnwrap(URL(string: sources[1].url)), in: 10))
+        XCTAssertFalse(card(.complete, single: true).activateCitation(try XCTUnwrap(first.link), in: 10))
+        XCTAssertFalse(card(.verifiedPrefix(points)).activateCitation(url, in: 10))
+        XCTAssertFalse(card(.progress(.generating)).activateCitation(url, in: 10))
+        XCTAssertEqual(selected, [second, first])
+        navigation.reveal(first, at: 10, in: .init(query: "q", points: points, sources: sources))
+        let old = try XCTUnwrap(navigation.pending)
+        navigation.laidOut(old)
+        var changed = points
+        changed[0] = .init(id: 10, text: "改写", evidence: [1, 22, 22], quotes: ["甲", "乙", "丙"], support: .direct)
+        navigation.validate(.init(query: "q", points: changed, sources: sources))
+        navigation.perform(old, show: { _ in XCTFail() }, restore: { _ in XCTFail() })
+        XCTAssertNil(navigation.focus)
+        XCTAssertFalse(navigation.ownsScroll)
+    }
+
+    private func checkCitationScroll(width: CGFloat, language: AppLanguage) async throws {
+        let quote = language == .zh ? "第二句对应的这条引文来自同名来源，网址不可用但仍可在此核对原文内容。" : "The exact excerpt from the second point."
+        let sentenceText = language == .zh ? "第二句有两处不同的引用。" : "Second point."
+        let filler = String(repeating: "Earlier evidence. ", count: 30)
+        let points: [ReaderAutoSearchSummary.Point] = [
+            .init(id: 10, text: "Earlier point.", evidence: [22], quotes: [filler], support: .direct),
+            .init(id: 20, text: sentenceText, evidence: [1, 22, 22],
+                  quotes: [filler, quote, "A further excerpt from this shared source is preserved."], support: .direct)
+        ]
+        let sources = [
+            AISearchSource(index: 22, url: "http://mirror.example/story", title: "Shared", text: quote),
+            AISearchSource(index: 1, url: "https://paper.example/story", title: "Shared", text: filler)
+        ]
+        let citations = ReaderSearchCitations.make(points: points, sources: sources)
+        let target = try XCTUnwrap(citations.entries(for: 20).first { $0.sourceIndex == 22 })
+        XCTAssertNil(target.sourceURL)
+        XCTAssertEqual(target.quote, quote)
+        let request = CitationRequest()
+        let box = NativeLayoutBox()
+        let size = CGSize(width: width, height: 190)
+        let navigation = request.navigation
+        let answer = ReaderCitationNavigation.Answer(query: "test", points: points, sources: sources)
+        var readY: CGFloat = 0
+        func card() -> ReaderSearchInsightCard {
+            ReaderSearchInsightCard(
+                points: points, sources: sources, language: language, expanded: navigation.expanded,
+                onToggleQuotes: { XCTFail() }, onOpenSource: { _ in XCTFail() },
+                navigation: navigation,
+                onCitation: { navigation.reveal($0, at: readY, in: answer) }
+            )
+        }
+        let root = GeometryReader { _ in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    card()
+                    Color.clear.frame(height: 400)
+                }
+                .padding(.vertical, 2)
+                .scrollTargetLayout()
+            }
+            .coordinateSpace(name: "reader.search.scroll")
+            .scrollPosition(Bindable(request).position)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in readY = y }
+            .modifier(ReaderCitationScroll(navigation: navigation, answer: answer, position: Bindable(request).position))
+            .padding(.horizontal, ReaderSearchMetrics.horizontalInset)
+        }
+        let frame = CGRect(origin: .zero, size: size)
+        let host = NSHostingView(rootView: NativeTextLayoutReader(content: root, box: box)
+            .frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.frame = frame
+        defer { window.contentView = nil }
+        func settle(_ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                if ready() { return }
+                try await Task.sleep(for: .milliseconds(5))
+            } while ContinuousClock.now < deadline
+        }
+        try await settle { !hostingScrollViews(in: host).isEmpty && !box.current.isEmpty }
+        let scroll = try XCTUnwrap(hostingScrollViews(in: host).first)
+        let viewport = scroll.convert(scroll.bounds, to: host)
+        XCTAssertEqual(viewport.minX, 16, accuracy: 0.5)
+        XCTAssertEqual(viewport.width, width == 340 ? 308 : 328, accuracy: 0.5)
+        let clip = scroll.contentView.convert(scroll.contentView.bounds, to: host)
+        let gutter = scroll.scrollerStyle == .legacy ? (scroll.verticalScroller?.frame.width ?? 0) : 0
+        XCTAssertEqual(clip.width, viewport.width - gutter, accuracy: 0.5)
+        XCTAssertEqual(scroll.documentVisibleRect.width, clip.width, accuracy: 0.5)
+        print("rail=\(width) viewport=\(viewport.width) clip=\(clip.width) gutter=\(gutter)")
+        request.position.scrollTo(y: 24)
+        try await settle { abs(scroll.documentVisibleRect.minY - 24) < 1 }
+        let saved = scroll.documentVisibleRect.minY
+        XCTAssertEqual(saved, 24, accuracy: 1)
+        let sentence = try XCTUnwrap(box.current.first { $0.characterCount == "\(sentenceText) [1][22]".count })
+        XCTAssertEqual(sentence.lines.first?.markerLengths, [
+            .init(pointID: 20, sourceIndex: 1): 3, .init(pointID: 20, sourceIndex: 22): 4
+        ])
+        navigation.expanded = true
+        func excerpt() -> CGRect? { box.current.first { $0.characterCount == quote.count }?.bounds }
+        try await settle { excerpt() != nil }
+        let before = try XCTUnwrap(excerpt())
+        XCTAssertGreaterThan(before.minY, size.height)
+        let documentY = before.minY + scroll.documentVisibleRect.minY
+        navigation.expanded = false
+        try await settle { excerpt() == nil }
+        XCTAssertNil(excerpt())
+        let marker = ReaderSearchInsightCard.CitationTarget(pointID: 20, sourceIndex: 22)
+        let link = try XCTUnwrap(marker.label.link)
+        XCTAssertTrue(card().activateCitation(link, in: 20))
+        try await settle { abs(scroll.documentVisibleRect.minY - documentY) < 5 }
+        let reached = scroll.documentVisibleRect.minY
+        XCTAssertEqual(reached, documentY, accuracy: 5)
+        XCTAssertEqual(navigation.focus?.destination, .quote(marker))
+        let shown = try XCTUnwrap(excerpt())
+        XCTAssertGreaterThanOrEqual(shown.minY, 7, "Stay below the results fade")
+        XCTAssertLessThan(shown.maxY, size.height)
+        let backText = language == .zh ? "返回原句" : "Back to sentence"
+        let back = try XCTUnwrap(box.current.first { $0.characterCount == backText.count && $0.bounds.minY >= 0 })
+        XCTAssertTrue(rectContained(back.bounds, in: frame))
+        XCTAssertTrue(rectContained(back.bounds, in: viewport))
+        XCTAssertTrue(rectContained(shown, in: viewport))
+        XCTAssertTrue(rectContained(back.bounds, in: clip))
+        XCTAssertTrue(rectContained(shown, in: clip))
+        XCTAssertFalse(back.isTruncated)
+        XCTAssertLessThanOrEqual(shown.maxX, back.bounds.minX)
+        XCTAssertEqual(box.current.filter {
+            $0.characterCount == "A further excerpt from this shared source is preserved.".count
+        }.count, 1)
+        XCTAssertTrue(navigation.returnToMarker())
+        try await settle { excerpt() == nil && abs(scroll.documentVisibleRect.minY - saved) < 1 }
+        XCTAssertNil(excerpt())
+        XCTAssertEqual(scroll.documentVisibleRect.minY, saved, accuracy: 1)
+        XCTAssertEqual(navigation.focus?.destination, .marker(marker))
+        XCTAssertFalse(navigation.expanded)
+        XCTAssertFalse(navigation.ownsScroll)
+        navigation.expanded = true
+        try await settle { excerpt() != nil }
+        XCTAssertTrue(card().activateCitation(link, in: 20))
+        try await settle { navigation.focus?.destination == .quote(marker) }
+        XCTAssertEqual(navigation.focus?.destination, .quote(marker))
+        XCTAssertEqual(scroll.documentVisibleRect.minY, documentY, accuracy: 5)
+        XCTAssertTrue(navigation.handleEscape())
+        try await settle { navigation.focus?.destination == .marker(marker) && abs(scroll.documentVisibleRect.minY - saved) < 1 }
+        XCTAssertTrue(navigation.expanded)
+        XCTAssertNotNil(excerpt())
+        XCTAssertEqual(scroll.documentVisibleRect.minY, saved, accuracy: 1)
+        XCTAssertEqual(navigation.focus?.destination, .marker(marker))
+        print("citation viewport: width=\(width) lang=\(language.rawValue) saved=\(saved) target=\(documentY) reached=\(reached) returned=\(scroll.documentVisibleRect.minY)")
+        func secondSentence() -> CGRect? {
+            box.current.first { $0.lines.contains { $0.markerLengths[marker] == 4 } }?.bounds
+        }
+        func firstQuote() -> CGRect? {
+            box.current.filter { $0.characterCount == filler.trimmingCharacters(in: .whitespaces).count }
+                .map(\.bounds).min { $0.minY < $1.minY }
+        }
+        let first = ReaderSearchInsightCard.CitationTarget(pointID: 10, sourceIndex: 22)
+        let normal = try XCTUnwrap(firstQuote())
+        let normalSecond = try XCTUnwrap(secondSentence()).minY + scroll.documentVisibleRect.minY
+        XCTAssertTrue(card().activateCitation(try XCTUnwrap(first.link), in: 10))
+        try await settle { navigation.focus?.destination == .quote(first) && (firstQuote()?.minY ?? 999) < 30 }
+        XCTAssertEqual(navigation.focus?.destination, .quote(first))
+        let highlighted = try XCTUnwrap(firstQuote())
+        let expandedSecond = try XCTUnwrap(secondSentence()).minY + scroll.documentVisibleRect.minY
+        XCTAssertGreaterThan(highlighted.height, normal.height)
+        let desiredY = expandedSecond - 45
+        navigation.interrupt()
+        XCTAssertFalse(navigation.ownsScroll)
+        XCTAssertEqual(navigation.selected, first)
+        request.position.scrollTo(y: desiredY)
+        try await settle { abs(readY - desiredY) < 1 && abs((secondSentence()?.minY ?? 999) - 45) < 1 }
+        let origin = try XCTUnwrap(secondSentence())
+        XCTAssertEqual(origin.minY, 45, accuracy: 1)
+        XCTAssertTrue(rectContained(origin, in: viewport))
+        XCTAssertTrue(card().activateCitation(link, in: 20))
+        XCTAssertTrue(navigation.ownsScroll)
+        try await settle { navigation.focus?.destination == .quote(marker) && abs(scroll.documentVisibleRect.minY - documentY) < 5 }
+        XCTAssertEqual(navigation.focus?.destination, .quote(marker))
+        XCTAssertEqual(scroll.documentVisibleRect.minY, documentY, accuracy: 5)
+        XCTAssertTrue(navigation.handleEscape())
+        try await settle { navigation.focus?.destination == .marker(marker) && abs((secondSentence()?.minY ?? 999) - origin.minY) < 1 }
+        let returned = try XCTUnwrap(secondSentence())
+        print("reflow width=\(viewport.width) lang=\(language.rawValue) heights=\(normal.height)/\(highlighted.height) documentShift=\(expandedSecond - normalSecond) sentence=\(origin.minY)/\(returned.minY)")
+        XCTAssertEqual(returned.minY, origin.minY, accuracy: 1)
+        XCTAssertTrue(rectContained(returned, in: viewport))
+        XCTAssertTrue(navigation.expanded)
+        XCTAssertEqual(navigation.focus?.destination, .marker(marker))
+        XCTAssertFalse(navigation.ownsScroll)
+        request.position.scrollTo(y: saved)
+        try await settle { abs(readY - saved) < 1 }
+        // No matching row will ever publish geometry. Leave ordinary disclosure
+        // usable without taking focus or holding the host's anchor correction.
+        navigation.reveal(.init(pointID: 999, sourceIndex: 22), at: saved, in: answer)
+        try await settle { !navigation.ownsScroll }
+        XCTAssertFalse(navigation.ownsScroll)
+        XCTAssertNil(navigation.focus)
+        XCTAssertTrue(navigation.expanded)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, saved, accuracy: 1)
+        XCTAssertFalse(window.isKeyWindow)
+    }
+
     func testOffscreenInsightCardKeepsQuotesWithTheirPointsWhenExpanded() async throws {
         let first = "The relay resumed shortly after the outage."
         let second = "Independent logs put the restart just before midnight."
@@ -807,6 +1147,15 @@ final class ReaderSearchStabilityTests: XCTestCase {
         }
     }
 
+    func testOffscreenMultiSourceRailRoutesCommandsAroundComposition() async throws {
+        let monitor = ReaderAutoSearchNetworkMonitor.shared
+        let previousOnline = monitor.isOnline
+        monitor.updateOnline(true)
+        defer { monitor.updateOnline(previousOnline) }
+        try await verifySuccessLayout(language: .zh, width: 340, height: 720, multipleSources: true)
+        try await verifySuccessLayout(language: .en, width: 360, height: 720, multipleSources: true)
+    }
+
     private func hostingScrollViews(in view: NSView) -> [NSScrollView] {
         var result: [NSScrollView] = []
         if let scroll = view as? NSScrollView { result.append(scroll) }
@@ -831,9 +1180,16 @@ final class ReaderSearchStabilityTests: XCTestCase {
     private func verifySuccessLayout(
         language: AppLanguage,
         width: CGFloat,
-        height: CGFloat
+        height: CGFloat,
+        multipleSources: Bool = false
     ) async throws {
         let fixture = SuccessLayoutFixture.make(language)
+        let secondQuote = language == .zh
+            ? "苹果 AI 语音功能延期后，语音入口继续灰度测试，文字工具仍按原计划向用户开放。"
+            : "Apple AI voice feature delay leaves speech input in limited testing while text tools remain available."
+        let opens = StabilityLockedInt()
+        let closes = StabilityLockedInt()
+        let services = StabilityLockedInt()
         let fixedNow = self.fixedNow
         let searchCalls = StabilityLockedInt()
         let readCalls = StabilityLockedInt()
@@ -881,7 +1237,7 @@ final class ReaderSearchStabilityTests: XCTestCase {
                 return .document(ResearchDocument(
                     url: hit.url,
                     title: hit.title,
-                    text: fixture.body(for: hit),
+                    text: (multipleSources && hit.url == hit2.url ? secondQuote + "\n" : "") + fixture.body(for: hit),
                     publishedAt: fixedNow,
                     fetchedAt: fixedNow,
                     source: .direct
@@ -889,6 +1245,14 @@ final class ReaderSearchStabilityTests: XCTestCase {
             },
             summarize: { _ in
                 modelCalls.increment()
+                if multipleSources {
+                    return AIChatResponse(text: """
+                    {"points":[
+                    {"text":"\(fixture.quote)","evidence":[{"index":2,"quote":"\(fixture.quote)"},{"index":1,"quote":"\(fixture.quote)"}]},
+                    {"text":"\(secondQuote)","evidence":[{"index":2,"quote":"\(secondQuote)"}]}
+                    ],"conflicts":[]}
+                    """, truncated: false)
+                }
                 let payload = """
                 {"points":[{"text":"\(fixture.quote)","evidence":[{"index":1,"quote":"\(fixture.quote)"}]}],"conflicts":[]}
                 """
@@ -907,18 +1271,30 @@ final class ReaderSearchStabilityTests: XCTestCase {
             networkSource: network,
             authorizationCenter: center
         )
-        session.makeService = { _, _, _ in service }
+        session.makeService = { _, _, _ in
+            services.increment()
+            return service
+        }
+        defer { session.reset() }
         session.submit(query: fixture.query, settings: settings, isPrivate: false, localResults: [])
         let settled = await waitSettled(session)
         XCTAssertTrue(settled, "\(language.rawValue) \(Int(width)): success session did not settle")
         XCTAssertEqual(session.phase, .completed)
         XCTAssertEqual(session.summaryOutcome, .success)
         let summary = try XCTUnwrap(session.summary)
-        XCTAssertEqual(summary.points.count, 1)
+        if multipleSources {
+            XCTAssertEqual(summary.points.map(\.id), [1, 2])
+            XCTAssertEqual(summary.points.map(\.text), [fixture.quote, secondQuote])
+            XCTAssertEqual(summary.points.map(\.quotes), [[fixture.quote, fixture.quote], [secondQuote]])
+            XCTAssertEqual(summary.points.map(\.evidence), [[2, 1], [2]])
+            XCTAssertEqual(session.verifiedPoints, summary.points)
+        } else {
+            XCTAssertEqual(summary.points.count, 1)
+            XCTAssertEqual(summary.points.first?.quotes, [fixture.quote])
+            XCTAssertEqual(summary.points.first?.evidence, [1])
+            XCTAssertEqual(session.verifiedPoints.count, 1)
+        }
         XCTAssertEqual(summary.points.first?.text, fixture.quote)
-        XCTAssertEqual(summary.points.first?.quotes, [fixture.quote])
-        XCTAssertEqual(summary.points.first?.evidence, [1])
-        XCTAssertEqual(session.verifiedPoints.count, 1)
         XCTAssertEqual(session.verifiedPoints.first?.text, fixture.quote)
         XCTAssertEqual(session.candidates.count, 2)
         XCTAssertEqual(session.candidates.map(\.hit.title), [fixture.title1, fixture.title2])
@@ -943,7 +1319,9 @@ final class ReaderSearchStabilityTests: XCTestCase {
         )
         let meta1 = "\(hit1.domain) · \(dateText)"
         let meta2 = "\(hit2.domain) · \(dateText)"
-        let targetTexts = [fixture.quote, fixture.title1, fixture.title2, meta1, meta2]
+        let summaryText = multipleSources ? fixture.quote + " [2][1]" : fixture.quote
+        let targetTexts = [summaryText, fixture.title1, fixture.title2, meta1, meta2]
+            + (multipleSources ? [secondQuote + " [2]"] : [])
         let expectedCounts = targetTexts.map(\.count)
         XCTAssertEqual(
             Set(expectedCounts).count,
@@ -970,11 +1348,11 @@ final class ReaderSearchStabilityTests: XCTestCase {
             ),
             language: language,
             isActiveTab: true,
-            onOpenResult: { _ in },
-            onOpenSource: { _ in },
+            onOpenResult: { _ in opens.increment() },
+            onOpenSource: { _ in opens.increment() },
             onConfigureAI: {},
-            onClose: {},
-            onOpenCitation: { _ in },
+            onClose: { closes.increment() },
+            onOpenCitation: { _ in opens.increment() },
             onSwitchToReaderMode: {},
             width: width
         )
@@ -1001,6 +1379,7 @@ final class ReaderSearchStabilityTests: XCTestCase {
         )
         window.contentView = host
         host.frame = NSRect(origin: .zero, size: size)
+        defer { window.contentView = nil }
         let expectedViewportWidth = width - ReaderSearchMetrics.horizontalInset * 2
         func resultScrollViews() -> [NSScrollView] {
             hostingScrollViews(in: host).filter { scroll in
@@ -1029,10 +1408,7 @@ final class ReaderSearchStabilityTests: XCTestCase {
         captured = layoutBox.current
         let scrolls = resultScrollViews()
         XCTAssertEqual(scrolls.count, 1, "\(language.rawValue) \(Int(width)): expected one results scroll viewport")
-        guard let scroll = scrolls.first else {
-            window.contentView = nil
-            return
-        }
+        let scroll = try XCTUnwrap(scrolls.first)
         let viewport = scroll.convert(scroll.bounds, to: host)
         XCTAssertFalse(scroll.isHidden)
         XCTAssertTrue(rectContained(viewport, in: host.bounds),
@@ -1087,7 +1463,67 @@ final class ReaderSearchStabilityTests: XCTestCase {
             return layout
         }
 
-        let summaryLayout = verifyTarget("summary", text: fixture.quote)
+        let summaryLayout = verifyTarget("summary", text: summaryText)
+        if multipleSources {
+            let first = try XCTUnwrap(summaryLayout)
+            let second = try XCTUnwrap(verifyTarget("second", text: secondQuote + " [2]"))
+            XCTAssertLessThanOrEqual(first.bounds.maxY, second.bounds.minY + 0.5)
+            typealias Marker = ReaderSearchInsightCard.CitationTarget
+            func markers(_ layout: NativeTextLayout) -> [Marker: Int] {
+                layout.lines.reduce(into: [:]) { $0.merge($1.markerLengths, uniquingKeysWith: +) }
+            }
+            XCTAssertEqual(markers(first), [Marker(pointID: 1, sourceIndex: 2): 3, Marker(pointID: 1, sourceIndex: 1): 3])
+            XCTAssertEqual(markers(second), [Marker(pointID: 2, sourceIndex: 2): 3])
+            XCTAssertEqual(captured.filter { !markers($0).isEmpty }.count, 2)
+            let field = try XCTUnwrap(searchField(in: host))
+            let delegate = try XCTUnwrap(field.delegate)
+            func command(_ selector: Selector, _ editor: NSTextView) throws -> Bool {
+                try XCTUnwrap(delegate.control?(field, textView: editor, doCommandBy: selector))
+            }
+            let cancel = #selector(NSResponder.cancelOperation(_:))
+            let down = #selector(NSResponder.moveDown(_:))
+            let marked = StabilityMarkedEditor(frame: .zero)
+            let plain = NSTextView(frame: .zero)
+            XCTAssertTrue(marked.hasMarkedText())
+            XCTAssertFalse(plain.hasMarkedText())
+            XCTAssertEqual(field.stringValue, fixture.query)
+            XCTAssertEqual(services.current, 1)
+            let revision = session.revision
+            for selector in [cancel, down, #selector(NSResponder.moveUp(_:)),
+                             #selector(NSResponder.insertNewline(_:)),
+                             #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:))] {
+                XCTAssertFalse(try command(selector, marked), "\(selector)")
+                XCTAssertEqual(quick.query, fixture.query)
+                XCTAssertEqual(session.summary, summary)
+                XCTAssertEqual(session.phase, .completed)
+                XCTAssertEqual(session.revision, revision)
+                XCTAssertEqual(services.current, 1)
+            }
+            // With no selection, one plain Escape must clear the query. A
+            // marked arrow leaking into selection would consume it instead.
+            if language == .en {
+                XCTAssertTrue(try command(down, plain))
+                XCTAssertTrue(try command(cancel, plain))
+                XCTAssertEqual(quick.query, fixture.query)
+                XCTAssertEqual(session.summary, summary)
+            }
+            XCTAssertTrue(try command(cancel, plain))
+            XCTAssertEqual(quick.query, "")
+            XCTAssertNil(session.summary)
+            XCTAssertTrue(session.verifiedPoints.isEmpty)
+            XCTAssertFalse(window.isKeyWindow)
+            XCTAssertEqual(opens.current, 0)
+            XCTAssertEqual(closes.current, 0)
+            XCTAssertEqual(services.current, 1)
+            XCTAssertEqual(searchCalls.current, 2)
+            XCTAssertEqual(readCalls.current, 2)
+            XCTAssertEqual(modelCalls.current, 1)
+            print("RAIL multi lang=\(language.rawValue) viewport=\(viewport.width) markers=\(markers(first))/\(markers(second)) "
+                + "queryCleared=\(quick.query.isEmpty) opens=\(opens.current) closes=\(closes.current) "
+                + "search=\(searchCalls.current) read=\(readCalls.current) summary=\(modelCalls.current)")
+            return
+        }
+        XCTAssertFalse(captured.contains { $0.lines.contains { !$0.markerLengths.isEmpty } })
         if let layout = summaryLayout {
             XCTAssertGreaterThanOrEqual(layout.lines.count, 2,
                                         "\(language.rawValue) \(Int(width)): summary must be multi-line")
@@ -1136,7 +1572,6 @@ final class ReaderSearchStabilityTests: XCTestCase {
             + "meta1Lines=\(meta1Layout?.lines.count ?? -1) meta1Bounds=\(meta1Layout?.bounds ?? .zero) "
             + "title2Lines=\(title2Layout?.lines.count ?? -1) title2Bounds=\(title2Layout?.bounds ?? .zero) "
             + "meta2Lines=\(meta2Layout?.lines.count ?? -1) meta2Bounds=\(meta2Layout?.bounds ?? .zero)")
-        window.contentView = nil
     }
 
     private func searchField(in root: NSView) -> NSSearchField? {

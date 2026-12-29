@@ -1,6 +1,159 @@
 import AppKit
 import SwiftUI
 
+/// A trip belongs to one answer. Only the destination's layout can release
+/// its pending scroll; late geometry from a previous trip is ignored.
+@MainActor @Observable
+final class ReaderCitationNavigation {
+    typealias Target = ReaderSearchInsightCard.CitationTarget
+    enum Destination: Equatable, Sendable {
+        case quote(Target)
+        case marker(Target)
+    }
+    struct Request: Equatable, Sendable {
+        let id = UUID()
+        let destination: Destination
+    }
+    struct Answer: Equatable {
+        let query: String
+        let points: [ReaderAutoSearchSummary.Point]
+        let sources: [AISearchSource]
+    }
+    private struct Visit {
+        let target: Target
+        let y: CGFloat
+        let sentenceY: CGFloat?
+        let expanded: Bool
+        let answer: Answer
+    }
+    // Card-local coordinates stay fixed during scrolling. A new highlight
+    // can rewrap a long preceding excerpt and move the next sentence.
+    @ObservationIgnored private var sentencePositions: [Int: CGFloat] = [:]
+    private var resumedReading = false
+    private var disclosed = false
+    var expanded: Bool {
+        get { disclosed }
+        set {
+            // Explicit header toggles and host resets end the round trip.
+            cancel()
+            disclosed = newValue
+        }
+    }
+    private var visit: Visit?
+    private(set) var pending: Request?
+    private(set) var ready: Request?
+    private(set) var focus: Request?
+    var selected: Target? { visit?.target }
+    var ownsScroll: Bool { pending != nil || (visit != nil && !resumedReading) }
+
+    func recordSentence(_ id: Int, y: CGFloat) {
+        sentencePositions[id] = y
+    }
+
+    func reveal(_ target: Target, at y: CGFloat, in answer: Answer) {
+        // Only replacing an existing highlight changes the layout above
+        // the origin. Never mix the collapsed and expanded view branches.
+        let replacing = expanded && visit != nil && visit?.target != target
+        visit = Visit(target: target, y: y, sentenceY: replacing ? sentencePositions[target.pointID] : nil,
+                      expanded: expanded, answer: answer)
+        resumedReading = false
+        disclosed = true
+        ready = nil
+        pending = Request(destination: .quote(target))
+    }
+
+    @discardableResult
+    func returnToMarker() -> Bool {
+        guard let visit else { return false }
+        if case .marker = pending?.destination { return true }
+        disclosed = visit.expanded
+        ready = nil
+        pending = Request(destination: .marker(visit.target))
+        return true
+    }
+
+    func handleEscape() -> Bool {
+        if returnToMarker() { return true }
+        guard expanded else { return false }
+        expanded = false
+        return true
+    }
+
+    func validate(_ answer: Answer?) {
+        if let visit, visit.answer != answer { cancel() }
+    }
+
+    func laidOut(_ request: Request) {
+        guard request == pending else { return }
+        ready = request
+    }
+
+    func perform(_ request: Request, show: (String) -> Void, restore: (CGFloat) -> Void) {
+        guard request == pending, request == ready, let visit else { return }
+        pending = nil
+        ready = nil
+        switch request.destination {
+        case .quote(let target):
+            show(target.scrollID)
+        case .marker(let target):
+            self.visit = nil
+            let shift: CGFloat
+            if let previous = visit.sentenceY, let current = sentencePositions[target.pointID] {
+                shift = current - previous
+            } else {
+                shift = 0
+            }
+            restore(max(0, visit.y + shift))
+        }
+        focus = request
+    }
+
+    func cancel() {
+        sentencePositions.removeAll(keepingCapacity: true)
+        visit = nil
+        pending = nil
+        ready = nil
+        focus = nil
+    }
+
+    func interrupt() {
+        if pending != nil {
+            cancel()
+        } else if visit != nil {
+            resumedReading = true
+        }
+    }
+}
+
+struct ReaderCitationScroll: ViewModifier {
+    let navigation: ReaderCitationNavigation
+    let answer: ReaderCitationNavigation.Answer?
+    @Binding var position: ScrollPosition
+
+    func body(content: Content) -> some View {
+        ScrollViewReader { proxy in
+            content
+                .onChange(of: answer) { _, value in navigation.validate(value) }
+                .onChange(of: navigation.ready) { _, request in
+                    guard let request else { return }
+                    navigation.validate(answer)
+                    navigation.perform(request) { id in
+                        proxy.scrollTo(id, anchor: .top)
+                    } restore: { y in
+                        position.scrollTo(y: y)
+                    }
+                }
+                .task(id: navigation.pending) { @MainActor in
+                    guard let request = navigation.pending else { return }
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    // A disappearing destination degrades to ordinary disclosure.
+                    if navigation.pending == request { navigation.cancel() }
+                }
+                .onDisappear { navigation.cancel() }
+        }
+    }
+}
+
 enum QuickSearchSurface: String, CaseIterable, Identifiable {
     case local
     case web
@@ -156,7 +309,11 @@ struct QuickSearchContent: View {
     @State private var showAllWeb = false
     /// The insight starts collapsed to one or two sentences. Quotes are an
     /// explicit, in-place disclosure, never a second card.
-    @State private var insightExpanded = false
+    @State private var citations = ReaderCitationNavigation()
+    private var insightExpanded: Bool {
+        get { citations.expanded }
+        nonmutating set { citations.expanded = newValue }
+    }
     @State private var selectedID: String?
     @FocusState private var focusedRowID: String?
     @State private var hoveredID: String?
@@ -330,6 +487,7 @@ struct QuickSearchContent: View {
         }
         .onChange(of: isPlainSearchPage, initial: true) { _, plain in
             if !plain {
+                citations.cancel()
                 pendingConsent = nil
                 stopSummaryReadyAffordance()
             }
@@ -714,15 +872,20 @@ struct QuickSearchContent: View {
         return autoSearch.summaryEvidence?.sources ?? []
     }
 
+    private var citationAnswer: ReaderCitationNavigation.Answer {
+        .init(query: model.query, points: autoSearch.verifiedPoints, sources: insightSources())
+    }
+
     private func insightCard(delivery: ReaderSearchInsightCard.Delivery) -> some View {
         let missingExtension: String? = {
             guard case .complete = delivery,
                   autoSearch.summary?.notes.contains(.missingExtension) == true else { return nil }
             return L10n.string("reader.quickSearch.auto.summary.missingExtension", language: language)
         }()
+        let answer = citationAnswer
         return ReaderSearchInsightCard(
-            points: autoSearch.verifiedPoints,
-            sources: insightSources(),
+            points: answer.points,
+            sources: answer.sources,
             language: language,
             expanded: insightExpanded,
             onToggleQuotes: {
@@ -734,10 +897,18 @@ struct QuickSearchContent: View {
             onOpenSource: onOpenSource,
             returnToSummaryRequest: returnToSummaryRequest,
             delivery: delivery,
-            limitationText: missingExtension
+            limitationText: missingExtension,
+            navigation: citations,
+            onCitation: { target in
+                guard case .complete = delivery, isActive, isPlainSearchPage,
+                      !scrollTracker.isDragging, answer == citationAnswer else { return }
+                pendingAnchorSnapshot = nil
+                stopSummaryReadyAffordance()
+                citations.reveal(target, at: scrollTracker.currentY, in: answer)
+            }
         )
         .transition(.opacity)
-        .animation(sectionMotion, value: insightExpanded)
+        .animation(citations.ownsScroll ? nil : sectionMotion, value: insightExpanded)
     }
 
     private var feedbackMutedColor: Color {
@@ -1175,7 +1346,11 @@ struct QuickSearchContent: View {
         input: ReaderSearchFeedback.Input,
         feedback: ReaderSearchFeedback
     ) -> some View {
-        ScrollView {
+        let answer: ReaderCitationNavigation.Answer? = {
+            guard case .answer = feedback, isActive, isPlainSearchPage else { return nil }
+            return citationAnswer
+        }()
+        return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 feedbackSlot(rows: rows, input: input, feedback: feedback)
 
@@ -1283,7 +1458,12 @@ struct QuickSearchContent: View {
         }
         .onScrollPhaseChange { _, phase in
             let active = phase == .tracking || phase == .interacting
+            if active { citations.interrupt() }
             scrollTracker.setDragging(active, hasPendingAnchor: pendingAnchorSnapshot != nil)
+        }
+        .modifier(ReaderCitationScroll(navigation: citations, answer: answer, position: $scrollPosition))
+        .onChange(of: citations.pending) { _, request in
+            if request != nil { pendingAnchorSnapshot = nil }
         }
         .mask { resultsFadeMask }
         .frame(
@@ -3562,10 +3742,7 @@ struct QuickSearchContent: View {
             collapseAI()
             return
         }
-        if insightExpanded {
-            insightExpanded = false
-            return
-        }
+        if citations.handleEscape() { return }
         if pendingConsent != nil || autoSearch.needsConsent {
             abandonPendingConsent()
             requestFieldFocus()
@@ -3704,6 +3881,7 @@ struct QuickSearchContent: View {
     }
 
     private func returnToSummary() {
+        citations.cancel()
         guard !trimmedQuery.isEmpty,
               autoSearch.phase == .completed,
               !autoSearch.verifiedPoints.isEmpty
@@ -3753,7 +3931,7 @@ struct QuickSearchContent: View {
         let willExpand = primaryNeedsExpansion || researchNeedsExpansion || partialNeedsExpansion
         let wasSkipping = skipNextAnchorCapture
 
-        if !wasSkipping, pendingAnchorSnapshot == nil, let anchor = oldAnchor,
+        if !citations.ownsScroll, !wasSkipping, pendingAnchorSnapshot == nil, let anchor = oldAnchor,
            let captured = ReaderSearchAnchorPolicy.capture(
                oldY: scrollTracker.currentY,
                keyboardSelectionActive: keyboardSelectionActive,
@@ -3793,6 +3971,10 @@ struct QuickSearchContent: View {
     }
 
     private func applyPendingAnchorAndSummaryReady() {
+        guard !citations.ownsScroll else {
+            pendingAnchorSnapshot = nil
+            return
+        }
         if let snapshot = pendingAnchorSnapshot {
             let currentIDs = scrollTracker.displayedIDs
             if let resolved = ReaderSearchAnchorPolicy.resolve(snapshot, currentVisibleIDs: currentIDs),
