@@ -358,6 +358,17 @@ private final class ReaderSearchHarnessRunState: @unchecked Sendable {
         withState { $0.sourcesByIndex[source.index] = source }
     }
 
+    /// Consent covers three article bodies across the whole run, even when
+    /// the local read ledger permits one more page. Never replace a sent source.
+    func registerSupplementIfAllowed(_ source: AISearchSource) -> Bool {
+        withState { state in
+            guard state.sourcesByIndex.count < 3,
+                  state.sourcesByIndex[source.index] == nil else { return false }
+            state.sourcesByIndex[source.index] = source
+            return true
+        }
+    }
+
     func nextSourceIndex() -> Int {
         withState { ($0.sourcesByIndex.keys.max() ?? 0) + 1 }
     }
@@ -2002,7 +2013,7 @@ private enum ReaderSearchHarnessImplementation {
             provider: source.provider,
             assessment: source.assessment
         )
-        state.registerSource(registered)
+        guard state.registerSupplementIfAllowed(registered) else { return nil }
         let reference = sourceReference(for: registered)
         return (
             registered,

@@ -7,6 +7,43 @@ import SwiftUI
 /// source disclosure before a complete verified answer exists. The old call
 /// site keeps working because the new parameters have defaults.
 struct ReaderSearchInsightCard: View {
+    struct CitationTarget: Hashable, TextAttribute, Sendable {
+        let pointID: Int
+        let sourceIndex: Int
+
+        var scrollID: String { "reader.citation.\(pointID).\(sourceIndex)" }
+        var link: URL? { URL(string: "newsbar-citation://point/\(pointID)/\(sourceIndex)") }
+        var label: AttributedString {
+            var label = AttributedString("[\(sourceIndex)]")
+            label.link = link
+            return label
+        }
+
+        enum Command: Equatable {
+            case select(CitationTarget)
+            case activate(CitationTarget)
+        }
+
+        func command(for key: KeyEquivalent, in markers: [Self]) -> Command? {
+            guard let index = markers.firstIndex(of: self) else { return nil }
+            switch key {
+            case .return, .space: return .activate(self)
+            case .leftArrow: return .select(markers[(index + markers.count - 1) % markers.count])
+            case .rightArrow: return .select(markers[(index + 1) % markers.count])
+            default: return nil
+            }
+        }
+
+        static func markers(for pointID: Int, citations: ReaderSearchCitations) -> [Self] {
+            guard citations.sourceCount > 1 else { return [] }
+            var seen: Set<Int> = []
+            return citations.entries(for: pointID).compactMap { entry in
+                guard seen.insert(entry.sourceIndex).inserted else { return nil }
+                return Self(pointID: pointID, sourceIndex: entry.sourceIndex)
+            }
+        }
+    }
+
     /// What the card is allowed to show right now. `complete` is the finished
     /// answer; `progress` is a real delivery stage; `verifiedPrefix` contains
     /// only already-verified complete sentences, never model tokens.
@@ -25,6 +62,19 @@ struct ReaderSearchInsightCard: View {
     let returnToSummaryRequest: Int
     let delivery: Delivery
     let limitationText: String?
+    let navigation: ReaderCitationNavigation?
+    let onCitation: (CitationTarget) -> Void
+
+    private enum CitationFocus: Hashable {
+        case sentence(Int)
+        case back
+    }
+    private struct SentenceLayout: Equatable, Sendable {
+        let y: CGFloat
+        let returning: ReaderCitationNavigation.Request?
+    }
+    @FocusState private var citationFocus: CitationFocus?
+    @State private var keyboardMarker: CitationTarget?
 
     @Environment(\.newsBarTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -49,7 +99,9 @@ struct ReaderSearchInsightCard: View {
         onOpenSource: @escaping (URL) -> Void,
         returnToSummaryRequest: Int = 0,
         delivery: Delivery = .complete,
-        limitationText: String? = nil
+        limitationText: String? = nil,
+        navigation: ReaderCitationNavigation? = nil,
+        onCitation: @escaping (CitationTarget) -> Void = { _ in }
     ) {
         self.points = points
         self.sources = sources
@@ -60,6 +112,8 @@ struct ReaderSearchInsightCard: View {
         self.returnToSummaryRequest = returnToSummaryRequest
         self.delivery = delivery
         self.limitationText = limitationText
+        self.navigation = navigation
+        self.onCitation = onCitation
     }
 
     private var isRetro: Bool { theme == .retroEditorial }
@@ -100,6 +154,7 @@ struct ReaderSearchInsightCard: View {
     var body: some View {
         let citations = ReaderSearchCitations.make(points: points, sources: sources)
         cardContent(citations: citations)
+            .coordinateSpace(name: "reader.citation.card")
             .padding(.horizontal, ReaderSearchMetrics.cardHorizontalPadding)
             .padding(.top, ReaderSearchMetrics.cardTopPadding)
             .padding(.bottom, ReaderSearchMetrics.cardBottomPadding)
@@ -121,6 +176,16 @@ struct ReaderSearchInsightCard: View {
             .padding(.bottom, ReaderSearchMetrics.cardBottomMargin)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(L10n.string("reader.quickSearch.auto.summary.title", language: language))
+            .onChange(of: navigation?.focus) { _, request in
+                guard let request, request == navigation?.focus else { return }
+                switch request.destination {
+                case .quote:
+                    citationFocus = .back
+                case .marker(let target):
+                    keyboardMarker = target
+                    citationFocus = .sentence(target.pointID)
+                }
+            }
             .onChange(of: returnToSummaryRequest) { _, _ in
                 guard canFocusSourceDisclosure(citations) else { return }
                 sourceDisclosureFocused = true
@@ -183,6 +248,20 @@ struct ReaderSearchInsightCard: View {
     private func canFocusSourceDisclosure(_ citations: ReaderSearchCitations) -> Bool {
         guard case .complete = delivery else { return false }
         return !citations.isEmpty && citations.sourceCount > 0
+    }
+
+    @discardableResult
+    func activateCitation(_ url: URL, in pointID: Int) -> Bool {
+        guard case .complete = delivery, navigation != nil else { return false }
+        let paired = Self.citationPairedPrefix(points, sources: sources)
+        guard (expanded ? paired[...] : paired.prefix(2)).contains(where: { $0.id == pointID }) else {
+            return false
+        }
+        let citations = ReaderSearchCitations.make(points: points, sources: sources)
+        let markers = CitationTarget.markers(for: pointID, citations: citations)
+        guard let target = markers.first(where: { $0.link == url }) else { return false }
+        onCitation(target)
+        return true
     }
 
     // MARK: - Header
@@ -328,44 +407,82 @@ struct ReaderSearchInsightCard: View {
         }
     }
 
-    private func answerText(
+    @ViewBuilder private func answerText(
         _ point: ReaderAutoSearchSummary.Point,
         citations: ReaderSearchCitations
     ) -> some View {
-        pointText(point, citations: citations)
+        let markers = CitationTarget.markers(for: point.id, citations: citations)
+        let active = markers.first { $0 == keyboardMarker } ?? markers.first
+        let focused = citationFocus == .sentence(point.id)
+        let sentence = pointText(point, markers: markers, selected: focused ? active : nil)
             .font(.system(size: answerFontSize, weight: .regular, design: fontDesign))
             .lineSpacing(answerLineSpacing)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
+        if let active, let navigation {
+            let pending = navigation.pending
+            sentence
+                .environment(\.openURL, OpenURLAction { url in
+                    activateCitation(url, in: point.id) ? .handled : .discarded
+                })
+                .focusable()
+                .focused($citationFocus, equals: .sentence(point.id))
+                .onKeyPress(keys: [.leftArrow, .rightArrow, .return, .space]) { key in
+                    guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else {
+                        return .ignored
+                    }
+                    switch active.command(for: key.key, in: markers) {
+                    case .activate(let target): onCitation(target)
+                    case .select(let target): keyboardMarker = target
+                    case nil: return .ignored
+                    }
+                    return .handled
+                }
+                .accessibilityActions {
+                    ForEach(markers, id: \.self) { marker in
+                        Button(citationLabel(marker)) { onCitation(marker) }
+                    }
+                }
+                .accessibilityValue(focused ? citationLabel(active) : "")
+                .help(L10n.string("reader.quickSearch.auto.summary.citationHelp", language: language))
+                .onGeometryChange(for: SentenceLayout?.self) { geometry in
+                    guard geometry.size.height > 0 else { return nil }
+                    let y = geometry.frame(in: .named("reader.citation.card")).minY
+                    if case .marker(let target) = pending?.destination, target.pointID == point.id {
+                        return SentenceLayout(y: y, returning: pending)
+                    }
+                    return SentenceLayout(y: y, returning: nil)
+                } action: { layout in
+                    guard let layout else { return }
+                    navigation.recordSentence(point.id, y: layout.y)
+                    if let ready = layout.returning { navigation.laidOut(ready) }
+                }
+        } else {
+            sentence
+        }
+    }
+
+    private func citationLabel(_ target: CitationTarget) -> String {
+        L10n.string("reader.quickSearch.auto.summary.showQuote", language: language, target.sourceIndex)
     }
 
     private func pointText(
         _ point: ReaderAutoSearchSummary.Point,
-        citations: ReaderSearchCitations
+        markers: [CitationTarget],
+        selected: CitationTarget?
     ) -> Text {
-        let base = Text(verbatim: point.text)
-            .foregroundStyle(inkColor)
-        guard citations.sourceCount > 1 else { return base }
-        let indices = citedIndices(for: point.id, citations: citations)
-        guard !indices.isEmpty else { return base }
-        let markers = " " + indices.map { "[\($0)]" }.joined()
-        let suffix = Text(verbatim: markers)
-            .foregroundStyle(accentColor)
-            .fontWeight(.semibold)
-        return base + suffix
-    }
-
-    private func citedIndices(
-        for pointID: Int,
-        citations: ReaderSearchCitations
-    ) -> [Int] {
-        var seen: Set<Int> = []
-        var result: [Int] = []
-        for citation in citations.entries(for: pointID)
-        where seen.insert(citation.sourceIndex).inserted {
-            result.append(citation.sourceIndex)
+        var text = Text(verbatim: point.text + (markers.isEmpty ? "" : " ")).foregroundStyle(inkColor)
+        for marker in markers {
+            var label = marker.label
+            if navigation == nil { label.link = nil }
+            let suffix = Text(label)
+                .customAttribute(marker)
+                .foregroundStyle(accentColor)
+                .fontWeight(.semibold)
+                .underline(navigation != nil, pattern: selected == marker ? .solid : .dot)
+            text = Text("\(text)\(suffix)")
         }
-        return result
+        return text
     }
 
     // MARK: - Quotes and sources
@@ -376,22 +493,51 @@ struct ReaderSearchInsightCard: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(quotes) { item in
+                let first = quotes.first { $0.sourceIndex == item.sourceIndex }
+                let anchor = CitationTarget(pointID: item.pointID, sourceIndex: item.sourceIndex)
+                let highlighted = first?.id == item.id && navigation?.selected == anchor
+                let pending = highlighted ? navigation?.pending : nil
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: item.quote)
-                        .font(.system(size: quoteFontSize, weight: .regular, design: fontDesign))
-                        .foregroundStyle(inkColor)
-                        .lineSpacing(quoteLineSpacing)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: item.quote)
+                            .font(.system(size: quoteFontSize, weight: .regular, design: fontDesign))
+                            .foregroundStyle(inkColor)
+                            .lineSpacing(quoteLineSpacing)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if highlighted {
+                            Button {
+                                navigation?.returnToMarker()
+                            } label: {
+                                Label(L10n.string("reader.quickSearch.auto.summary.backToSentence", language: language),
+                                      systemImage: "arrow.uturn.backward")
+                                    .font(.system(size: metaFontSize, weight: .medium))
+                                    .fixedSize()
+                                    .frame(minHeight: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(accentColor)
+                            .focusable()
+                            .focused($citationFocus, equals: .back)
+                        }
+                    }
                     sourceRow(item, multipleSources: citations.sourceCount > 1)
                 }
                 .padding(.leading, ReaderSearchMetrics.quoteIndent)
+                .padding(.top, highlighted ? 8 : 0) // Clear the results viewport's 7 pt fade.
                 .overlay(alignment: .leading) {
                     Rectangle()
-                        .fill(ruleColor)
-                        .frame(width: ReaderSearchMetrics.quoteRuleWidth)
+                        .fill(highlighted ? accentColor : ruleColor)
+                        .frame(width: highlighted ? 4 : ReaderSearchMetrics.quoteRuleWidth)
                         .allowsHitTesting(false)
                 }
+                .onGeometryChange(for: ReaderCitationNavigation.Request?.self) { geometry in
+                    guard case .quote = pending?.destination, geometry.size.height > 0 else { return nil }
+                    return pending
+                } action: { ready in
+                    if let ready { navigation?.laidOut(ready) }
+                }
+                .id(citations.sourceCount > 1 && first?.id == item.id ? anchor.scrollID : item.id)
             }
         }
         .accessibilityElement(children: .contain)

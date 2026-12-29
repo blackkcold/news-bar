@@ -140,7 +140,7 @@ final class ResearchWorkspaceModel {
     private let coordinator: ResearchCoordinator
     private let launcher: WorkspaceResearchLauncher
     private let searchService: WorkspaceSearchService
-    private let archiveStore = AISearchArchiveStore()
+    private let archiveStore: AISearchArchiveStore
     private let reconciler = WorkspaceReconciler()
     private let detailBuilder = WorkspaceDetailBuilder()
     /// Stage 4 injects the real RSS checker here. Nil is a visible "pending"
@@ -207,13 +207,15 @@ final class ResearchWorkspaceModel {
         launcher: WorkspaceResearchLauncher? = nil,
         search: WorkspaceSearchService? = nil,
         researchStore: any ResearchPersisting = ResearchStore.shared,
-        eventStore: any NewsEventPersisting = NewsEventStore.shared
+        eventStore: any NewsEventPersisting = NewsEventStore.shared,
+        archiveStore: AISearchArchiveStore = AISearchArchiveStore()
     ) {
         self.orchestrator = orchestrator
         self.settings = settings
         self.store = store
         self.researchStore = researchStore
         self.eventStore = eventStore
+        self.archiveStore = archiveStore
         let resolvedCoordinator = coordinator ?? .shared
         self.coordinator = resolvedCoordinator
         self.eventController = eventController
