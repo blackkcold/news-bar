@@ -18,7 +18,7 @@ typealias ReaderAutoSearchStrictClientFactory = @MainActor (
     String,
     String,
     AIChatQuota,
-    @Sendable () async throws -> Void
+    @escaping @Sendable () async throws -> Void
 ) -> any AIChatClienting
 
 /// One strict, pre-reserved automatic summary run.

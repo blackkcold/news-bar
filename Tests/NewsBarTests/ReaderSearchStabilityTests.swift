@@ -652,6 +652,128 @@ final class ReaderSearchStabilityTests: XCTestCase {
         }
     }
 
+    func testOffscreenInsightCardKeepsQuotesWithTheirPointsWhenExpanded() async throws {
+        let first = "The relay resumed shortly after the outage."
+        let second = "Independent logs put the restart just before midnight."
+        let third = "The second station confirmed successful recovery."
+        let unsupported = "This unsupported claim must not make it into the finished card even when expanded."
+        let later = "A later cited claim must never jump past the unsupported point in the finished answer."
+        let originalQuote = "Engineers recovered the original signal after resetting the southern receiver in the field."
+        let mirrorQuote = "The offline mirror logged the final timestamp without a secure address."
+        let missingQuote = "This excerpt has no corresponding source in the search results and cannot belong to any displayed citation."
+        let points = [
+            ReaderAutoSearchSummary.Point(
+                id: 10, text: first, evidence: [1, 1], quotes: [originalQuote, originalQuote], support: .direct
+            ),
+            .init(id: 20, text: second, evidence: [22, 99], quotes: [mirrorQuote, missingQuote], support: .direct),
+            .init(id: 30, text: third, evidence: [1], quotes: [originalQuote], support: .direct),
+            .init(id: 40, text: unsupported, evidence: [99], quotes: [missingQuote], support: .direct),
+            .init(id: 50, text: later, evidence: [1], quotes: [originalQuote], support: .direct),
+        ]
+        // Reverse source order to catch accidental pairing by array position.
+        let sources = [
+            AISearchSource(
+                index: 22, url: "http://mirror.example/transcript",
+                title: "Mirror Transcript", text: mirrorQuote
+            ),
+            AISearchSource(
+                index: 1, url: "https://bulletin.example/log",
+                title: "Northern Operations Bulletin Archive", text: originalQuote
+            ),
+        ]
+
+        // Text.Layout exposes glyph counts and bounds, not the source strings.
+        // Distinct lengths identify these fixture strings in the native layout.
+        let firstLine = "\(first) [1]"
+        let secondLine = "\(second) [22]"
+        let thirdLine = "\(third) [1]"
+        let originalSource = "[1] Open original · Northern Operations Bulletin Archive"
+        let mirrorSource = "[22] Mirror Transcript"
+        let incorrectMirrorLink = "[22] Open original · Mirror Transcript"
+        let expandedOrder = [
+            firstLine, originalQuote, originalSource,
+            secondLine, mirrorQuote, mirrorSource,
+            thirdLine, originalQuote, originalSource,
+        ]
+        let trackedStrings = Set(expandedOrder + [
+            incorrectMirrorLink, missingQuote, unsupported, "\(later) [1]",
+        ])
+        let trackedCounts = Set(trackedStrings.map(\.count))
+        XCTAssertEqual(trackedCounts.count, trackedStrings.count, "Fixture lengths must stay unique")
+        let swappedMarkerCounts = ["\(first) [22]", "\(second) [1]", "\(third) [22]"].map(\.count)
+        XCTAssertTrue(
+            trackedCounts.isDisjoint(with: swappedMarkerCounts),
+            "Swapped markers must not match any tracked layout length"
+        )
+
+        for expanded in [false, true] {
+            let expected = expanded ? expandedOrder : [firstLine, secondLine]
+            let lastRow = try XCTUnwrap(expected.last)
+            let layouts = try await offscreenInsightLayouts(
+                ReaderSearchInsightCard(
+                    points: points, sources: sources, language: .en, expanded: expanded,
+                    onToggleQuotes: { XCTFail("Rendering must not toggle disclosure") },
+                    onOpenSource: { _ in XCTFail("Rendering must not open a source") }
+                ),
+                completingTextLength: lastRow.count,
+                expectedOccurrences: expected.filter { $0 == lastRow }.count
+            )
+            let rows = layouts.filter { trackedCounts.contains($0.characterCount) }
+                .sorted { $0.bounds.midY < $1.bounds.midY }
+
+            XCTAssertEqual(rows.map(\.characterCount), expected.map(\.count), "expanded=\(expanded)")
+            for row in rows {
+                XCTAssertFalse(row.isTruncated)
+                XCTAssertFalse(row.bounds.isEmpty)
+                XCTAssertTrue(rectContained(row.bounds, in: CGRect(x: 0, y: 0, width: 540, height: 620)))
+            }
+            for (above, below) in zip(rows, rows.dropFirst()) {
+                XCTAssertLessThanOrEqual(above.bounds.maxY, below.bounds.minY + 0.5)
+            }
+        }
+    }
+
+    private func offscreenInsightLayouts(
+        _ card: ReaderSearchInsightCard,
+        completingTextLength: Int,
+        expectedOccurrences: Int
+    ) async throws -> [NativeTextLayout] {
+        let size = CGSize(width: 540, height: 620)
+        let frame = CGRect(origin: .zero, size: size)
+        let box = NativeLayoutBox()
+        let root = NativeTextLayoutReader(
+            content: card
+                .environment(\.newsBarTheme, AppTheme.modern)
+                .frame(maxHeight: .infinity, alignment: .top),
+            box: box
+        )
+        .frame(width: size.width, height: size.height)
+        let host = NSHostingView(rootView: root)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.frame = frame
+        defer { window.contentView = nil }
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        var captured: [NativeTextLayout]
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            captured = box.current
+            let completeRows = captured.filter {
+                $0.characterCount == completingTextLength && !$0.isTruncated && !$0.bounds.isEmpty
+            }
+            if completeRows.count >= expectedOccurrences {
+                return captured
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        } while ContinuousClock.now < deadline
+        XCTFail(
+            "Timed out waiting for \(expectedOccurrences) complete row(s) of length \(completingTextLength) "
+                + "(expanded=\(card.expanded)); observed lengths: \(captured.map(\.characterCount))"
+        )
+        return captured
+    }
+
     func testOffscreenSuccessStateAt450ShowsRealSummaryAndTwoResultRows() async throws {
         let zh = SuccessLayoutFixture.make(.zh)
         let legacyMatches: (String, String) -> Bool = { candidate, target in
